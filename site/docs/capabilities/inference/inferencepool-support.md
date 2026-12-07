@@ -131,6 +131,78 @@ AIGatewayRoute provides several advantages over standard HTTPRoute when used wit
 - Cost tracking and management
 - Request/response transformation
 
+## Standby Endpoint Picker
+
+Envoy cannot route a request to an InferencePool without the pool's endpoint picker. While the
+endpoint picker is down, restarting or on a node that was lost, every request to the pool fails,
+even though the model servers behind it are healthy.
+
+A pool can name a second endpoint picker for Envoy to use during that time. Annotate the
+InferencePool with the name of the standby's Service, which must be in the pool's namespace:
+
+```yaml
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: my-pool
+  annotations:
+    aigateway.envoyproxy.io/standby-endpoint-picker-service: my-epp-standby
+spec:
+  endpointPickerRef:
+    name: my-epp
+    port:
+      number: 9002
+```
+
+A pool without the annotation is unchanged: one endpoint picker, no health checks.
+
+Both endpoint pickers are health-checked on the endpoint picker port itself, the port Envoy sends
+requests to, so no other port has to be open between Envoy and an endpoint picker. The endpoint
+picker must answer the gRPC health protocol there. The Gateway API Inference Extension endpoint
+picker does when it is started with `--health-checking`.
+
+How Envoy chooses:
+
+- It checks both endpoint pickers once a second with the gRPC health protocol, on the endpoint
+  picker port and over the same TLS as requests, asking for the
+  `envoy.service.ext_proc.v3.ExternalProcessor` service. Two failed checks in a row make an
+  endpoint picker unhealthy, and two passed checks make it healthy again.
+- New requests go to the pool's own endpoint picker while it is healthy, and to the standby only
+  while it is not. When the pool's own endpoint picker is healthy again, new requests return to it.
+- A failed connection or a reset stream takes an endpoint picker out for new requests for five
+  seconds at once, without waiting for the health check.
+- A request that is already with an endpoint picker stays with it. Requests in flight on an
+  endpoint picker that dies fail; the standby protects the requests that come after.
+- If neither endpoint picker is healthy, Envoy spreads requests over both rather than failing
+  every request. That is also what happens while neither answers health checks, for example
+  because both run without `--health-checking`: requests are served, by either, and there is no
+  switch to wait for.
+- A standby that Envoy cannot reach is unhealthy and gets no requests while the pool's own
+  endpoint picker is healthy. The pool then behaves as it does without a standby.
+
+When requests are disturbed:
+
+- The standby is found by DNS. Creating or removing the standby Service under an annotation that
+  is already there changes nothing in Envoy's configuration and does not disturb requests. The
+  annotation may name a Service that does not exist yet.
+- Adding, changing or removing the annotation on a pool that is serving changes how Envoy connects
+  to that pool's endpoint picker, and the requests that pool has in flight at that moment fail.
+  Other pools are not affected. Set the annotation when the pool is created, or when that is
+  acceptable.
+
+What you provide:
+
+- A second endpoint picker for the pool behind the standby Service, serving the pool's endpoint
+  picker port as the pool's own does.
+- Both endpoint pickers answering the gRPC health protocol on that port (`--health-checking` on
+  the Gateway API Inference Extension endpoint picker).
+- An endpoint picker that can serve at any time. Both endpoint pickers receive requests in turn
+  during a switch, so the standby must not wait to be elected. An endpoint picker that reports
+  ready only while it holds a leader lease is not a standby in this sense.
+- Different nodes for the two, if the standby is to cover the loss of a node.
+- A standby Service name that is a valid Service name. An annotation with any other value is
+  ignored, and the pool keeps its one endpoint picker.
+
 ## Getting Started
 
 To use InferencePool with Agent Router, you'll need to:

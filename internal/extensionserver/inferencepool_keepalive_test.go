@@ -148,7 +148,7 @@ func TestGetInferencePoolByMetadata_SixFieldFormat(t *testing.T) {
 
 	for _, reference := range []string{
 		"test-ns/test-pool/test-picker/9002/buffered",
-		"test-ns/test-pool/test-picker/9002/buffered/true/true/extra",
+		"test-ns/test-pool/test-picker/9002/buffered/true/true/test-picker-standby/extra",
 	} {
 		assert.Nil(t, getInferencePoolByMetadata(withReference(reference)), reference)
 	}
