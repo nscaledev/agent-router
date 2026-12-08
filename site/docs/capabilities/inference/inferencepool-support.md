@@ -169,8 +169,11 @@ How Envoy chooses:
   endpoint picker unhealthy, and two passed checks make it healthy again.
 - New requests go to the pool's own endpoint picker while it is healthy, and to the standby only
   while it is not. When the pool's own endpoint picker is healthy again, new requests return to it.
-- A failed connection or a reset stream takes an endpoint picker out for new requests for five
-  seconds at once, without waiting for the health check.
+- A failed connection, a reset stream or an answer of 502, 503 or 504 (a gRPC `UNAVAILABLE` or
+  `DEADLINE_EXCEEDED`) takes an endpoint picker out for new requests at once, without waiting for
+  the health check. It stays out until its next passed health check, five seconds at most: an
+  endpoint picker that is still alive is back after about a second, and a dead one stays out
+  because the health check has marked it unhealthy by then.
 - A request that is already with an endpoint picker stays with it. Requests in flight on an
   endpoint picker that dies fail; the standby protects the requests that come after.
 - If neither endpoint picker is healthy, Envoy spreads requests over both rather than failing
@@ -178,7 +181,34 @@ How Envoy chooses:
   because both run without `--health-checking`: requests are served, by either, and there is no
   switch to wait for.
 - A standby that Envoy cannot reach is unhealthy and gets no requests while the pool's own
-  endpoint picker is healthy. The pool then behaves as it does without a standby.
+  endpoint picker is healthy. The pool then behaves as it does without a standby, with one
+  difference: naming a standby also gives the pool's own endpoint picker the one-second connect
+  timeout and the ejection above, so a connection to it that takes longer than a second to open
+  now fails.
+- When an endpoint picker fails its health check, Envoy drains its connections to it: no new
+  request uses them, and each closes when its requests have ended. Requests therefore return to
+  a replaced endpoint picker on new connections, with or without HTTP/2 keepalive.
+
+What the health check does and does not show:
+
+- A passed check shows that the endpoint picker answers on its port, not that it can route. With
+  `--health-checking`, the Gateway API Inference Extension endpoint picker reports `SERVING` for
+  the service from startup on and never changes it; it reports readiness on its separate health
+  port.
+- Behind a Kubernetes Service that covers most of the difference. An endpoint picker whose pod
+  is not ready is not behind its Service, so its check fails because nothing answers. A running
+  endpoint picker that stops being ready is found only when its readiness probe has failed often
+  enough to take the pod out of the Service, which can take much longer than two checks.
+
+What a standby Service must be:
+
+- Each endpoint picker should be one address to Envoy, a Service with a cluster IP. The switch is
+  then all or nothing. Behind a headless Service every pod is an address of its own, and Envoy
+  starts moving a share of the requests to the standby as soon as some of the pool's own endpoint
+  picker pods are unhealthy.
+- Health checks do not reuse a connection: each proxy opens a new TLS connection to each endpoint
+  picker every second. That is small for a few pools and worth knowing for a gateway with many
+  pools that name a standby.
 
 When requests are disturbed:
 

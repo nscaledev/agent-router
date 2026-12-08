@@ -336,8 +336,10 @@ const (
 	// health, in either direction. With the period above, a dead endpoint picker is out, and a
 	// recovered one back, about two seconds later.
 	endpointPickerHealthCheckThreshold = 2
-	// endpointPickerEjectionTime is how long an endpoint picker gets no new requests after one
-	// failed connection or reset stream. It covers the time the health check needs to notice.
+	// endpointPickerEjectionTime is the longest an endpoint picker gets no new requests after one
+	// failed connection, reset stream or gateway error. It covers the time the health check needs
+	// to notice a dead endpoint picker. One that is alive is back sooner, at its next passed
+	// health check.
 	endpointPickerEjectionTime = 5 * time.Second
 	// endpointPickerStandbyConnectTimeout replaces the ten seconds a single endpoint picker gets:
 	// with a standby to go to, a request should not wait that long on one that does not answer.
@@ -400,8 +402,14 @@ func addStandbyEndpointPicker(c *clusterv3.Cluster, pool *gwaiev1.InferencePool,
 		TlsOptions: &corev3.HealthCheck_TlsOptions{AlpnProtocols: []string{"h2"}},
 	}}
 	// The health check needs about two seconds to see a dead endpoint picker. Until then, one
-	// failed connection or reset stream takes it out for new requests. Only errors Envoy sees on
-	// the connection count: an endpoint picker that answers, with whatever status, stays in.
+	// failed connection or reset stream takes it out for new requests. So does one answer of 502,
+	// 503 or 504, which is how a gRPC UNAVAILABLE or DEADLINE_EXCEEDED from the endpoint picker
+	// counts; any other answer leaves it in.
+	//
+	// SuccessfulActiveHealthCheckUnejectHost keeps its default, true: a passed health check puts
+	// an ejected endpoint picker back at once. An endpoint picker that reset one stream but still
+	// answers health checks is therefore out for about a second, not for the whole ejection time,
+	// which only a dead one serves until the health check has marked it unhealthy.
 	c.OutlierDetection = &clusterv3.OutlierDetection{
 		SplitExternalLocalOriginErrors:         true,
 		ConsecutiveLocalOriginFailure:          wrapperspb.UInt32(1),
