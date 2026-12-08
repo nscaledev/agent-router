@@ -28,7 +28,10 @@ func http2OptionsOfEndpointPickerCluster(t *testing.T, cluster *clusterv3.Cluste
 	require.True(t, ok)
 	opts := &upstreamsv3.HttpProtocolOptions{}
 	require.NoError(t, anyOpts.UnmarshalTo(opts))
-	return opts.GetExplicitHttpConfig().GetHttp2ProtocolOptions()
+	http2Opts := opts.GetExplicitHttpConfig().GetHttp2ProtocolOptions()
+	// A cluster that lost HTTP/2 altogether would also have no keepalive, so require the options.
+	require.NotNil(t, http2Opts)
+	return http2Opts
 }
 
 func keepaliveTestPool(annotations map[string]string) *gwaiev1.InferencePool {
