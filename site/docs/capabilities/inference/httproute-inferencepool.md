@@ -135,11 +135,13 @@ With keepalive enabled, Envoy detects a dead connection within about 22 seconds 
 
 The endpoint picker must accept a PING every 15 seconds. A gRPC server closes the connection with a `GOAWAY` when a client sends PINGs more often than its keepalive enforcement policy allows, and the grpc-go default allows far fewer PINGs than this. For llm-d-router, the policy that accepts these PINGs was added in [llm-d-router#3711](https://github.com/llm-d/llm-d-router/pull/3711); llm-d-router v1.0.0 doesn't include it.
 
-Keepalive still works with an endpoint picker that doesn't accept these PINGs, but its idle connections are closed periodically. In tests against llm-d-router v1.0.0:
+Keepalive still works with an endpoint picker that doesn't accept these PINGs, but its idle connections are closed periodically, and so is a connection whose requests wait a long time for the model. Enable it against such an endpoint picker only if no request waits about a minute without a response. In tests against llm-d-router v1.0.0:
 
 - While requests kept flowing, the endpoint picker closed no connections: about 33 minutes of continuous traffic and 1,983 requests.
 - While no requests were flowing, the endpoint picker closed the connections with a `GOAWAY` within 30 to 60 seconds. Envoy opened new connections for the next requests, and all of them succeeded.
 - A request sent at the moment the endpoint picker closes a connection can fail with `500`.
+
+The PINGs sent while a request is waiting count against the endpoint picker's policy too, unless it has sent something back in between. In a test against llm-d-router v0.10.0, non-streaming requests that took longer than about 65 seconds all failed with `500` when the endpoint picker closed the connection under them (5 of 5), and one that finished in 61 seconds succeeded. With keepalive disabled, the same requests succeeded.
 
 ## Next Steps
 
