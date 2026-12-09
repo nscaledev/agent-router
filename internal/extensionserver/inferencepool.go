@@ -50,6 +50,17 @@ const (
 	processingBodyModeAnnotation = "aigateway.envoyproxy.io/processing-body-mode"
 	// allowModeOverrideAnnotation is the annotation key for configuring allow mode override
 	allowModeOverrideAnnotation = "aigateway.envoyproxy.io/allow-mode-override"
+	// endpointPickerKeepaliveAnnotation is the annotation key for enabling HTTP/2 keepalive
+	// (periodic PING frames) on the connections from Envoy to the endpoint picker.
+	endpointPickerKeepaliveAnnotation = "aigateway.envoyproxy.io/endpoint-picker-http2-keepalive"
+	// endpointPickerKeepaliveInterval is how often Envoy sends an HTTP/2 PING to the endpoint picker
+	// when keepalive is enabled. Envoy adds a random jitter (15% by default) that only makes the
+	// interval longer, so it never drops below the 10s minimum that an endpoint picker with a gRPC
+	// keepalive enforcement policy may require.
+	endpointPickerKeepaliveInterval = 15 * time.Second
+	// endpointPickerKeepaliveTimeout is how long Envoy waits for a PING response before closing the
+	// connection, so that requests stop going to an endpoint picker that is no longer reachable.
+	endpointPickerKeepaliveTimeout = 5 * time.Second
 )
 
 func (s *Server) constructInferencePoolsFrom(extensionResources []*egextension.ExtensionResource) []*gwaiev1.InferencePool {
@@ -98,9 +109,17 @@ func getInferencePoolByMetadata(meta *corev3.Metadata) *gwaiev1.InferencePool {
 		}
 	}
 
+	// The reference has seven fields, with endpointPickerKeepalive last. The older six-field
+	// format, written before endpointPickerKeepalive was added, is also accepted, with
+	// endpointPickerKeepalive set to "false", so that metadata written by an older controller
+	// keeps working during an upgrade.
 	result := strings.Split(metadata, "/")
-	if len(result) != 6 {
+	if len(result) != 6 && len(result) != 7 {
 		return nil
+	}
+	endpointPickerKeepalive := "false"
+	if len(result) == 7 {
+		endpointPickerKeepalive = result[6]
 	}
 	ns := result[0]
 	name := result[1]
@@ -116,8 +135,9 @@ func getInferencePoolByMetadata(meta *corev3.Metadata) *gwaiev1.InferencePool {
 			Name:      name,
 			Namespace: ns,
 			Annotations: map[string]string{
-				processingBodyModeAnnotation: processingBodyMode,
-				allowModeOverrideAnnotation:  allowModeOverride,
+				processingBodyModeAnnotation:      processingBodyMode,
+				allowModeOverrideAnnotation:       allowModeOverride,
+				endpointPickerKeepaliveAnnotation: endpointPickerKeepalive,
 			},
 		},
 		Spec: gwaiev1.InferencePoolSpec{
@@ -130,7 +150,8 @@ func getInferencePoolByMetadata(meta *corev3.Metadata) *gwaiev1.InferencePool {
 }
 
 // buildMetadataForInferencePool adds InferencePool metadata to the cluster for reference by other components.
-// encoded as a string in the format: "namespace/name/serviceName/port/bodyMode/allowModeOverride".
+// encoded as a string in the format:
+// "namespace/name/serviceName/port/bodyMode/allowModeOverride/endpointPickerKeepalive".
 func buildEPPMetadataForCluster(cluster *clusterv3.Cluster, inferencePool *gwaiev1.InferencePool) {
 	// Initialize cluster metadata structure if not present.
 	if cluster.Metadata == nil {
@@ -168,6 +189,8 @@ func buildEPPMetadata(metadata *corev3.Metadata, inferencePool *gwaiev1.Inferenc
 	processingBodyMode := getProcessingBodyModeStringFromAnnotations(inferencePool)
 	// Read allow mode override from annotations, default to false
 	allowModeOverride := getAllowModeOverrideStringFromAnnotations(inferencePool)
+	// Read endpoint picker HTTP/2 keepalive from annotations, default to false
+	endpointPickerKeepalive := getEndpointPickerKeepaliveStringFromAnnotations(inferencePool)
 
 	// Store InferencePool reference as metadata for later retrieval.
 	// The reference includes all information needed to build EPP clusters and filters.
@@ -179,6 +202,7 @@ func buildEPPMetadata(metadata *corev3.Metadata, inferencePool *gwaiev1.Inferenc
 			portForInferencePool(inferencePool),
 			processingBodyMode,
 			allowModeOverride,
+			endpointPickerKeepalive,
 		),
 	)
 }
@@ -250,11 +274,22 @@ func buildExtProcClusterForInferencePoolEndpointPicker(pool *gwaiev1.InferencePo
 		},
 	}
 
+	http2ProtocolOptions := &corev3.Http2ProtocolOptions{}
+	if getEndpointPickerKeepaliveFromAnnotations(pool) {
+		// Send periodic HTTP/2 PINGs and close the connection when a PING isn't answered in time.
+		// Without this, Envoy can't tell that the endpoint picker went away without closing the
+		// connection (e.g. its node failed), and requests keep waiting on the dead connection.
+		http2ProtocolOptions.ConnectionKeepalive = &corev3.KeepaliveSettings{
+			Interval: durationpb.New(endpointPickerKeepaliveInterval),
+			Timeout:  durationpb.New(endpointPickerKeepaliveTimeout),
+		}
+	}
+
 	http2Opts := &upstreamsv3.HttpProtocolOptions{
 		UpstreamProtocolOptions: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig_{
 			ExplicitHttpConfig: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig{
 				ProtocolConfig: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig_Http2ProtocolOptions{
-					Http2ProtocolOptions: &corev3.Http2ProtocolOptions{},
+					Http2ProtocolOptions: http2ProtocolOptions,
 				},
 			},
 		},
@@ -386,6 +421,44 @@ func getAllowModeOverrideFromAnnotations(pool *gwaiev1.InferencePool) bool {
 	}
 
 	return value == "true"
+}
+
+// getEndpointPickerKeepaliveFromAnnotations reads whether HTTP/2 keepalive to the endpoint picker
+// is enabled from InferencePool annotations.
+// Returns true for "true" and false for "false". Keepalive is disabled by default.
+// Unlike allowModeOverride, "false" is handled as its own case so that the default can later be
+// switched to enabled while "false" keeps meaning disabled.
+func getEndpointPickerKeepaliveFromAnnotations(pool *gwaiev1.InferencePool) bool {
+	annotations := pool.GetAnnotations()
+	if annotations == nil {
+		return false // default to disabled
+	}
+
+	value, exists := annotations[endpointPickerKeepaliveAnnotation]
+	if !exists {
+		return false // default to disabled
+	}
+
+	switch value {
+	case "true":
+		return true
+	case "false":
+		return false
+	default:
+		// Invalid value, default to disabled
+		return false
+	}
+}
+
+// getEndpointPickerKeepaliveStringFromAnnotations reads the endpoint picker keepalive setting from
+// InferencePool annotations, for encoding into the metadata.
+func getEndpointPickerKeepaliveStringFromAnnotations(pool *gwaiev1.InferencePool) string {
+	// Only encode the values getEndpointPickerKeepaliveFromAnnotations understands, so a raw annotation
+	// value can't add a "/" to the encoded metadata (see getInferencePoolByMetadata).
+	if getEndpointPickerKeepaliveFromAnnotations(pool) {
+		return "true"
+	}
+	return "false"
 }
 
 // getProcessingBodyModeStringFromAnnotations reads the processing body mode from InferencePool annotations.
