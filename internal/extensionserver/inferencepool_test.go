@@ -79,8 +79,8 @@ func TestBuildAndParseMetadata_RoundTrip(t *testing.T) {
 	assert.True(t, ok)
 	encodedStr := val.GetStringValue()
 
-	// Check encoded format: ns/name/svc/port/mode/override
-	assert.Equal(t, "test-ns/test-pool/test-picker/9090/buffered/true", encodedStr)
+	// Check encoded format: ns/name/svc/port/mode/override/keepalive
+	assert.Equal(t, "test-ns/test-pool/test-picker/9090/buffered/true/false", encodedStr)
 
 	// 2. Parse Metadata back to Pool
 	parsedPool := getInferencePoolByMetadata(metadata)
