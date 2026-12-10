@@ -128,6 +128,31 @@ These namespaces travel into the processor. The processor writes `io.envoy.ai_ga
 
 The list belongs to the Gateway that declares it and governs that Gateway's AI traffic, so attaching a route to a Gateway cannot widen what a different Gateway forwards. Under Envoy Gateway's `mergeGateways`, every Gateway in the class shares one Envoy, so a namespace any one of them declares is forwarded for all of their AI traffic. The per-Gateway isolation described above does not hold in that setup.
 
+### External Processor Circuit Breaker
+
+Envoy reaches the external processor sidecar through a cluster named `ai-gateway-extproc-uds`, and every in-flight AI request holds a stream on it. That cluster's circuit breaker therefore caps the concurrent AI requests each Envoy pod can serve. Above the cap, Envoy cannot reach the external processor and the request fails.
+
+The `spec.extProc.circuitBreaker` field sets that cap. Both limits default to `8192` when unset, well above Envoy's own default of `1024`:
+
+```yaml
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: my-gateway-config
+  namespace: default
+spec:
+  extProc:
+    circuitBreaker:
+      maxParallelRequests: 16384 # Envoy max_requests: requests open to the external processor at once
+      maxPendingRequests: 16384 # Envoy max_pending_requests: requests waiting for a connection to it
+```
+
+- The limits apply to each Envoy pod separately, so a Gateway with three Envoy replicas serves up to three times `maxParallelRequests`.
+- A change takes effect without restarting Envoy or the external processor.
+- Under Envoy Gateway's `mergeGateways`, every Gateway in the class shares one Envoy and one such cluster, so for each limit the largest value any of their `GatewayConfig`s sets applies to all of them.
+
+You can see the limits in force in the Envoy admin `/clusters` output, as `ai-gateway-extproc-uds::default_priority::max_requests` and `ai-gateway-extproc-uds::default_priority::max_pending_requests`. The `cluster.ai-gateway-extproc-uds.upstream_rq_active_overflow` and `upstream_rq_pending_overflow` stats count the requests refused because a limit was reached.
+
 ### Forward Proxy (Egress)
 
 The `spec.forwardProxy` field routes all upstream AI/LLM traffic from Gateways referencing this `GatewayConfig` through an HTTP CONNECT forward proxy. This is intended for data planes deployed in locked-down networks that have no direct outbound access to providers and require all egress to traverse a proxy.
