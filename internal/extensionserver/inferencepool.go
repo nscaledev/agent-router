@@ -19,15 +19,18 @@ import (
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	httpconnectionmanagerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	rawbufferv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/raw_buffer/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	upstreamsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	gwaiev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
@@ -50,6 +53,21 @@ const (
 	processingBodyModeAnnotation = "aigateway.envoyproxy.io/processing-body-mode"
 	// allowModeOverrideAnnotation is the annotation key for configuring allow mode override
 	allowModeOverrideAnnotation = "aigateway.envoyproxy.io/allow-mode-override"
+	// endpointPickerKeepaliveAnnotation is the annotation key for enabling HTTP/2 keepalive
+	// (periodic PING frames) on the connections from Envoy to the endpoint picker.
+	endpointPickerKeepaliveAnnotation = "aigateway.envoyproxy.io/endpoint-picker-http2-keepalive"
+	// endpointPickerKeepaliveInterval is how often Envoy sends an HTTP/2 PING to the endpoint picker
+	// when keepalive is enabled. Envoy adds a random jitter (15% by default) that only makes the
+	// interval longer, so it never drops below the 10s minimum that an endpoint picker with a gRPC
+	// keepalive enforcement policy may require.
+	endpointPickerKeepaliveInterval = 15 * time.Second
+	// endpointPickerKeepaliveTimeout is how long Envoy waits for a PING response before closing the
+	// connection, so that requests stop going to an endpoint picker that is no longer reachable.
+	endpointPickerKeepaliveTimeout = 5 * time.Second
+	// standbyEndpointPickerServiceAnnotation is the annotation key that names the Service of a
+	// standby endpoint picker in the InferencePool's namespace. With it, new requests go to the
+	// standby while the pool's own endpoint picker is unhealthy.
+	standbyEndpointPickerServiceAnnotation = "aigateway.envoyproxy.io/standby-endpoint-picker-service"
 )
 
 func (s *Server) constructInferencePoolsFrom(extensionResources []*egextension.ExtensionResource) []*gwaiev1.InferencePool {
@@ -98,9 +116,17 @@ func getInferencePoolByMetadata(meta *corev3.Metadata) *gwaiev1.InferencePool {
 		}
 	}
 
+	// The reference has seven fields, with endpointPickerKeepalive last, and one more for a pool
+	// with a standby endpoint picker. The older six-field format, written before
+	// endpointPickerKeepalive was added, is also accepted, with endpointPickerKeepalive set to
+	// "false", so that metadata written by an older controller keeps working during an upgrade.
 	result := strings.Split(metadata, "/")
-	if len(result) != 6 {
+	if len(result) != 6 && len(result) != 7 && len(result) != 8 {
 		return nil
+	}
+	endpointPickerKeepalive := "false"
+	if len(result) >= 7 {
+		endpointPickerKeepalive = result[6]
 	}
 	ns := result[0]
 	name := result[1]
@@ -111,14 +137,19 @@ func getInferencePoolByMetadata(meta *corev3.Metadata) *gwaiev1.InferencePool {
 	}
 	processingBodyMode := result[4]
 	allowModeOverride := result[5]
+	annotations := map[string]string{
+		processingBodyModeAnnotation:      processingBodyMode,
+		allowModeOverrideAnnotation:       allowModeOverride,
+		endpointPickerKeepaliveAnnotation: endpointPickerKeepalive,
+	}
+	if len(result) == 8 {
+		annotations[standbyEndpointPickerServiceAnnotation] = result[7]
+	}
 	return &gwaiev1.InferencePool{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ns,
-			Annotations: map[string]string{
-				processingBodyModeAnnotation: processingBodyMode,
-				allowModeOverrideAnnotation:  allowModeOverride,
-			},
+			Name:        name,
+			Namespace:   ns,
+			Annotations: annotations,
 		},
 		Spec: gwaiev1.InferencePoolSpec{
 			EndpointPickerRef: &gwaiev1.EndpointPickerRef{
@@ -130,7 +161,9 @@ func getInferencePoolByMetadata(meta *corev3.Metadata) *gwaiev1.InferencePool {
 }
 
 // buildMetadataForInferencePool adds InferencePool metadata to the cluster for reference by other components.
-// encoded as a string in the format: "namespace/name/serviceName/port/bodyMode/allowModeOverride".
+// encoded as a string in the format:
+// "namespace/name/serviceName/port/bodyMode/allowModeOverride/endpointPickerKeepalive",
+// followed by "/standbyServiceName" for a pool with a standby endpoint picker.
 func buildEPPMetadataForCluster(cluster *clusterv3.Cluster, inferencePool *gwaiev1.InferencePool) {
 	// Initialize cluster metadata structure if not present.
 	if cluster.Metadata == nil {
@@ -168,6 +201,10 @@ func buildEPPMetadata(metadata *corev3.Metadata, inferencePool *gwaiev1.Inferenc
 	processingBodyMode := getProcessingBodyModeStringFromAnnotations(inferencePool)
 	// Read allow mode override from annotations, default to false
 	allowModeOverride := getAllowModeOverrideStringFromAnnotations(inferencePool)
+	// Read endpoint picker HTTP/2 keepalive from annotations, default to false
+	endpointPickerKeepalive := getEndpointPickerKeepaliveStringFromAnnotations(inferencePool)
+	// Read the standby endpoint picker from annotations, default to none
+	standbyServiceName := getStandbyEndpointPickerStringFromAnnotations(inferencePool)
 
 	// Store InferencePool reference as metadata for later retrieval.
 	// The reference includes all information needed to build EPP clusters and filters.
@@ -179,6 +216,8 @@ func buildEPPMetadata(metadata *corev3.Metadata, inferencePool *gwaiev1.Inferenc
 			portForInferencePool(inferencePool),
 			processingBodyMode,
 			allowModeOverride,
+			endpointPickerKeepalive,
+			standbyServiceName,
 		),
 	)
 }
@@ -250,11 +289,22 @@ func buildExtProcClusterForInferencePoolEndpointPicker(pool *gwaiev1.InferencePo
 		},
 	}
 
+	http2ProtocolOptions := &corev3.Http2ProtocolOptions{}
+	if getEndpointPickerKeepaliveFromAnnotations(pool) {
+		// Send periodic HTTP/2 PINGs and close the connection when a PING isn't answered in time.
+		// Without this, Envoy can't tell that the endpoint picker went away without closing the
+		// connection (e.g. its node failed), and requests keep waiting on the dead connection.
+		http2ProtocolOptions.ConnectionKeepalive = &corev3.KeepaliveSettings{
+			Interval: durationpb.New(endpointPickerKeepaliveInterval),
+			Timeout:  durationpb.New(endpointPickerKeepaliveTimeout),
+		}
+	}
+
 	http2Opts := &upstreamsv3.HttpProtocolOptions{
 		UpstreamProtocolOptions: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig_{
 			ExplicitHttpConfig: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig{
 				ProtocolConfig: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig_Http2ProtocolOptions{
-					Http2ProtocolOptions: &corev3.Http2ProtocolOptions{},
+					Http2ProtocolOptions: http2ProtocolOptions,
 				},
 			},
 		},
@@ -268,7 +318,144 @@ func buildExtProcClusterForInferencePoolEndpointPicker(pool *gwaiev1.InferencePo
 		"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": anyHTTP2,
 	}
 
+	if standbyServiceName, ok := standbyEndpointPickerFromAnnotations(pool); ok {
+		if err := addStandbyEndpointPicker(c, pool, standbyServiceName); err != nil {
+			return nil, err
+		}
+	}
+
 	return c, nil
+}
+
+const (
+	// endpointPickerHealthCheckPort is the port health checks go to: the gRPC health port of the
+	// Gateway API Inference Extension endpoint picker, which is where it reports whether it can
+	// route. It is the default of the endpoint picker's --grpc-health-port.
+	//
+	// The endpoint picker can also answer health checks on the port ext_proc is served on, with
+	// --health-checking. That answer is set to SERVING once at startup and never changes, so it
+	// shows that the port answers and nothing more.
+	endpointPickerHealthCheckPort = 9003
+	// endpointPickerHealthCheckService is the gRPC health service a health check asks for: the
+	// ext_proc service. On its health port the endpoint picker answers SERVING for it only while
+	// its pool has synced, its plugins are ready and it is not shutting down.
+	endpointPickerHealthCheckService = "envoy.service.ext_proc.v3.ExternalProcessor"
+	// endpointPickerHealthCheckSocketMatch is the name of the plaintext transport socket, and the
+	// key health checks select it by.
+	endpointPickerHealthCheckSocketMatch = "endpoint-picker-health-check"
+	// endpointPickerHealthCheckPeriod is both the interval between two health checks of one
+	// endpoint picker and the time one check may take.
+	endpointPickerHealthCheckPeriod = time.Second
+	// endpointPickerHealthCheckThreshold is how many checks in a row change an endpoint picker's
+	// health, in either direction. With the period above, a dead endpoint picker is out, and a
+	// recovered one back, about two seconds later.
+	endpointPickerHealthCheckThreshold = 2
+	// endpointPickerEjectionTime is the longest an endpoint picker gets no new requests after one
+	// failed connection, reset stream or gateway error. It covers the time the health check needs
+	// to notice a dead endpoint picker. One that is alive is back sooner, at its next passed
+	// health check.
+	endpointPickerEjectionTime = 5 * time.Second
+	// endpointPickerStandbyConnectTimeout replaces the ten seconds a single endpoint picker gets:
+	// with a standby to go to, a request should not wait that long on one that does not answer.
+	endpointPickerStandbyConnectTimeout = time.Second
+)
+
+// addStandbyEndpointPicker turns the one-address endpoint picker cluster into two priorities: the
+// pool's own endpoint picker first, the standby second. Envoy health-checks both and sends new
+// ext_proc streams to the standby only while the pool's own endpoint picker is unhealthy.
+//
+// The cluster built here is the same whether or not the standby Service exists yet. Envoy
+// replaces a cluster whose definition changes, and replacing a cluster resets the ext_proc
+// streams, and so the requests, that are open on it. So adding or removing the annotation on a
+// pool that is serving resets its requests once, while the standby Service coming or going under
+// an annotation that is already there resets nothing: the name only starts or stops resolving.
+func addStandbyEndpointPicker(c *clusterv3.Cluster, pool *gwaiev1.InferencePool, standbyServiceName string) error {
+	standbyDNSName := fmt.Sprintf("%s.%s.svc", standbyServiceName, pool.GetNamespace())
+	endpoint := func(host string) *endpointv3.LbEndpoint {
+		return &endpointv3.LbEndpoint{
+			HostIdentifier: &endpointv3.LbEndpoint_Endpoint{
+				Endpoint: &endpointv3.Endpoint{
+					Address: &corev3.Address{
+						Address: &corev3.Address_SocketAddress{
+							SocketAddress: &corev3.SocketAddress{
+								Address:  host,
+								Protocol: corev3.SocketAddress_TCP,
+								PortSpecifier: &corev3.SocketAddress_PortValue{
+									PortValue: portForInferencePool(pool),
+								},
+							},
+						},
+					},
+					HealthCheckConfig: &endpointv3.Endpoint_HealthCheckConfig{PortValue: endpointPickerHealthCheckPort},
+				},
+			},
+		}
+	}
+	c.LoadAssignment.Endpoints = []*endpointv3.LocalityLbEndpoints{
+		{Priority: 0, LbEndpoints: []*endpointv3.LbEndpoint{endpoint(dnsNameForInferencePool(pool))}},
+		{Priority: 1, LbEndpoints: []*endpointv3.LbEndpoint{endpoint(standbyDNSName)}},
+	}
+	c.ConnectTimeout = durationpb.New(endpointPickerStandbyConnectTimeout)
+
+	// Health checks go to the endpoint picker's health port, not to the port ext_proc is served
+	// on, so an endpoint picker that answers but cannot route is unhealthy too. That port is
+	// plaintext, while the cluster's transport socket is TLS for ext_proc. Health checks carry
+	// this match so that they, and only they, use a plaintext socket: an endpoint has no metadata
+	// to match, so requests keep the cluster's own socket.
+	plaintextMatch, err := structpb.NewStruct(map[string]any{endpointPickerHealthCheckSocketMatch: "plaintext"})
+	if err != nil {
+		return fmt.Errorf("failed to build health check match for InferencePool cluster %s: %w", c.Name, err)
+	}
+	rawBuffer, err := toAny(&rawbufferv3.RawBuffer{})
+	if err != nil {
+		return fmt.Errorf("failed to build plaintext socket for InferencePool cluster %s: %w", c.Name, err)
+	}
+	c.TransportSocketMatches = []*clusterv3.Cluster_TransportSocketMatch{{
+		Name:  endpointPickerHealthCheckSocketMatch,
+		Match: plaintextMatch,
+		TransportSocket: &corev3.TransportSocket{
+			Name:       "envoy.transport_sockets.raw_buffer",
+			ConfigType: &corev3.TransportSocket_TypedConfig{TypedConfig: rawBuffer},
+		},
+	}}
+	c.HealthChecks = []*corev3.HealthCheck{{
+		Timeout:            durationpb.New(endpointPickerHealthCheckPeriod),
+		Interval:           durationpb.New(endpointPickerHealthCheckPeriod),
+		NoTrafficInterval:  durationpb.New(endpointPickerHealthCheckPeriod),
+		UnhealthyThreshold: wrapperspb.UInt32(endpointPickerHealthCheckThreshold),
+		HealthyThreshold:   wrapperspb.UInt32(endpointPickerHealthCheckThreshold),
+		// Each address is a Service. A check that kept its connection would stay on the Pod it
+		// first reached, and go on reporting that Pod after the Service has moved to a replacement.
+		// A connection that lives for one check is also never idle long enough for the cluster's
+		// HTTP/2 keepalive to send a PING on it, which a gRPC server may answer by closing it.
+		ReuseConnection: wrapperspb.Bool(false),
+		HealthChecker: &corev3.HealthCheck_GrpcHealthCheck_{
+			GrpcHealthCheck: &corev3.HealthCheck_GrpcHealthCheck{ServiceName: endpointPickerHealthCheckService},
+		},
+		TransportSocketMatchCriteria: plaintextMatch,
+	}}
+	// The health check needs about two seconds to see a dead endpoint picker. Until then, one
+	// failed connection or reset stream takes it out for new requests. So does one answer of 502,
+	// 503 or 504, which is how a gRPC UNAVAILABLE or DEADLINE_EXCEEDED from the endpoint picker
+	// counts; any other answer leaves it in.
+	//
+	// SuccessfulActiveHealthCheckUnejectHost keeps its default, true: a passed health check puts
+	// an ejected endpoint picker back at once. An endpoint picker that reset one stream but still
+	// answers health checks is therefore out for about a second, not for the whole ejection time,
+	// which only a dead one serves until the health check has marked it unhealthy.
+	c.OutlierDetection = &clusterv3.OutlierDetection{
+		SplitExternalLocalOriginErrors:         true,
+		ConsecutiveLocalOriginFailure:          wrapperspb.UInt32(1),
+		EnforcingConsecutiveLocalOriginFailure: wrapperspb.UInt32(100),
+		ConsecutiveGatewayFailure:              wrapperspb.UInt32(1),
+		EnforcingConsecutiveGatewayFailure:     wrapperspb.UInt32(100),
+		EnforcingConsecutive_5Xx:               wrapperspb.UInt32(0),
+		EnforcingSuccessRate:                   wrapperspb.UInt32(0),
+		Interval:                               durationpb.New(time.Second),
+		BaseEjectionTime:                       durationpb.New(endpointPickerEjectionTime),
+		MaxEjectionPercent:                     wrapperspb.UInt32(100),
+	}
+	return nil
 }
 
 // httpProtocolOptionsForInferencePoolBackend builds TypedExtensionProtocolOptions for the
@@ -386,6 +573,65 @@ func getAllowModeOverrideFromAnnotations(pool *gwaiev1.InferencePool) bool {
 	}
 
 	return value == "true"
+}
+
+// getEndpointPickerKeepaliveFromAnnotations reads whether HTTP/2 keepalive to the endpoint picker
+// is enabled from InferencePool annotations.
+// Returns true for "true" and false for "false". Keepalive is disabled by default.
+// Unlike allowModeOverride, "false" is handled as its own case so that the default can later be
+// switched to enabled while "false" keeps meaning disabled.
+func getEndpointPickerKeepaliveFromAnnotations(pool *gwaiev1.InferencePool) bool {
+	annotations := pool.GetAnnotations()
+	if annotations == nil {
+		return false // default to disabled
+	}
+
+	value, exists := annotations[endpointPickerKeepaliveAnnotation]
+	if !exists {
+		return false // default to disabled
+	}
+
+	switch value {
+	case "true":
+		return true
+	case "false":
+		return false
+	default:
+		// Invalid value, default to disabled
+		return false
+	}
+}
+
+// getEndpointPickerKeepaliveStringFromAnnotations reads the endpoint picker keepalive setting from
+// InferencePool annotations, for encoding into the metadata.
+func getEndpointPickerKeepaliveStringFromAnnotations(pool *gwaiev1.InferencePool) string {
+	// Only encode the values getEndpointPickerKeepaliveFromAnnotations understands, so a raw annotation
+	// value can't add a "/" to the encoded metadata (see getInferencePoolByMetadata).
+	if getEndpointPickerKeepaliveFromAnnotations(pool) {
+		return "true"
+	}
+	return "false"
+}
+
+// standbyEndpointPickerFromAnnotations reads the name of the pool's standby endpoint picker
+// Service from InferencePool annotations. ok is false for a pool without a standby, which is the
+// default.
+//
+// A name that no Service can have also reads as no standby. The pool then keeps working on its
+// one endpoint picker, rather than getting a cluster whose second address can never resolve.
+func standbyEndpointPickerFromAnnotations(pool *gwaiev1.InferencePool) (serviceName string, ok bool) {
+	serviceName = pool.GetAnnotations()[standbyEndpointPickerServiceAnnotation]
+	if len(validation.IsDNS1035Label(serviceName)) > 0 {
+		return "", false
+	}
+	return serviceName, true
+}
+
+// getStandbyEndpointPickerStringFromAnnotations reads the name of the standby endpoint picker
+// Service from InferencePool annotations. It is empty for a pool without a standby.
+func getStandbyEndpointPickerStringFromAnnotations(pool *gwaiev1.InferencePool) string {
+	name, _ := standbyEndpointPickerFromAnnotations(pool)
+	return name
 }
 
 // getProcessingBodyModeStringFromAnnotations reads the processing body mode from InferencePool annotations.
