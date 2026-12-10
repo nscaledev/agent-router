@@ -290,11 +290,24 @@ func (b *extProcBuilder) extProcContainerHash(input extProcContainerInput) strin
 		MaxRecvMsgSize:                 b.maxRecvMsgSize,
 		ExtProcAsSideCar:               b.extProcAsSideCar,
 		NeedMCP:                        input.needMCP,
-		GatewayConfigExtProc:           extProcSpecFromInput(input),
+		GatewayConfigExtProc:           extProcSpecForHash(extProcSpecFromInput(input)),
 	}
 	marshaled, _ := stdjson.Marshal(digest)
 	sum := sha256.Sum256(marshaled)
 	return hex.EncodeToString(sum[:])
+}
+
+// extProcSpecForHash returns the extProc spec without the fields that never reach the injected
+// container, so changing them does not roll the workload. The circuit breaker is Envoy cluster
+// config the extension server applies live. Leaving it out also keeps the hash of a GatewayConfig
+// that predates the field unchanged, so an upgrade does not roll existing gateways.
+func extProcSpecForHash(spec *aigv1b1.GatewayConfigExtProc) *aigv1b1.GatewayConfigExtProc {
+	if spec == nil || spec.CircuitBreaker == nil {
+		return spec
+	}
+	withoutCB := *spec
+	withoutCB.CircuitBreaker = nil
+	return &withoutCB
 }
 
 func extProcSpecFromInput(input extProcContainerInput) *aigv1b1.GatewayConfigExtProc {

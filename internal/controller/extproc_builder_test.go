@@ -453,3 +453,39 @@ func TestExtProcBuilder_fileIDEncryption(t *testing.T) {
 	b.fileIDFallbackEncryptionSeed = ""
 	require.Equal(t, &filterapi.FileIDEncryption{Seed: "file-seed", Iterations: 100}, b.fileIDEncryption())
 }
+
+// TestExtProcContainerHash_IgnoresCircuitBreaker asserts that spec.extProc.circuitBreaker does not
+// move the workload template hash. The circuit breaker is Envoy cluster config the extension
+// server applies live; it does not change the injected container, so a change to it must not
+// roll the Envoy pods.
+func TestExtProcContainerHash_IgnoresCircuitBreaker(t *testing.T) {
+	b := newTestBuilder()
+	withCircuitBreaker := func(cb *aigv1b1.GatewayConfigExtProcCircuitBreaker) extProcContainerInput {
+		gc := testGatewayConfig.DeepCopy()
+		gc.Spec.ExtProc.CircuitBreaker = cb
+		return extProcContainerInput{gatewayConfig: gc}
+	}
+	base := b.extProcContainerHash(withCircuitBreaker(nil))
+	require.Equal(t, b.extProcContainerHash(extProcContainerInput{gatewayConfig: testGatewayConfig}), base)
+	for _, cb := range []*aigv1b1.GatewayConfigExtProcCircuitBreaker{
+		{},
+		{MaxParallelRequests: ptr.To[int64](9000)},
+		{MaxParallelRequests: ptr.To[int64](9100), MaxPendingRequests: ptr.To[int64](9101)},
+	} {
+		require.Equal(t, base, b.extProcContainerHash(withCircuitBreaker(cb)), "circuitBreaker %+v moved the hash", cb)
+	}
+
+	// A GatewayConfig whose extProc sets only the circuit breaker hashes like one with no extProc.
+	onlyCB := &aigv1b1.GatewayConfig{Spec: aigv1b1.GatewayConfigSpec{ExtProc: &aigv1b1.GatewayConfigExtProc{
+		CircuitBreaker: &aigv1b1.GatewayConfigExtProcCircuitBreaker{MaxParallelRequests: ptr.To[int64](9000)},
+	}}}
+	require.Equal(t,
+		b.extProcContainerHash(extProcContainerInput{gatewayConfig: &aigv1b1.GatewayConfig{Spec: aigv1b1.GatewayConfigSpec{ExtProc: &aigv1b1.GatewayConfigExtProc{}}}}),
+		b.extProcContainerHash(extProcContainerInput{gatewayConfig: onlyCB}))
+
+	// The container inputs beside it still move the hash, and the fixture is not mutated.
+	changed := withCircuitBreaker(&aigv1b1.GatewayConfigExtProcCircuitBreaker{MaxParallelRequests: ptr.To[int64](9000)})
+	changed.gatewayConfig.Spec.ExtProc.Kubernetes.Image = ptr.To("gcr.io/custom/extproc:v3")
+	require.NotEqual(t, base, b.extProcContainerHash(changed))
+	require.NotNil(t, changed.gatewayConfig.Spec.ExtProc.CircuitBreaker)
+}
