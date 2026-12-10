@@ -183,23 +183,32 @@ func TestServerPostTranslateModify_extProcUDSCircuitBreaker(t *testing.T) {
 }
 
 // A UDS cluster already in the request is passed through as is: its circuit breaker, set or not,
-// is never replaced.
+// is never replaced or added.
 func TestServerPostTranslateModify_existingExtProcUDSClusterUntouched(t *testing.T) {
 	s := newCircuitBreakerServer(t, newFakeClient(), map[string]*aigv1b1.GatewayConfigExtProcCircuitBreaker{
 		"gw": {MaxParallelRequests: ptr.To[int64](9000)},
 	})
-	existing := &clusterv3.Cluster{
-		Name: extProcUDSClusterName,
-		CircuitBreakers: &clusterv3.CircuitBreakers{Thresholds: []*clusterv3.CircuitBreakers_Thresholds{
-			{MaxRequests: wrapperspb.UInt32(7)},
+	for _, tc := range []struct {
+		name     string
+		existing *clusterv3.Cluster
+	}{
+		{name: "without a circuit breaker", existing: &clusterv3.Cluster{Name: extProcUDSClusterName}},
+		{name: "with its own circuit breaker", existing: &clusterv3.Cluster{
+			Name: extProcUDSClusterName,
+			CircuitBreakers: &clusterv3.CircuitBreakers{Thresholds: []*clusterv3.CircuitBreakers_Thresholds{
+				{MaxRequests: wrapperspb.UInt32(7)},
+			}},
 		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := proto.Clone(tc.existing)
+			res, err := s.PostTranslateModify(t.Context(), &egextension.PostTranslateModifyRequest{
+				Clusters: []*clusterv3.Cluster{tc.existing},
+				Routes:   snapshotOf("gw"),
+			})
+			require.NoError(t, err)
+			require.Len(t, res.Clusters, 1)
+			require.True(t, proto.Equal(want, res.Clusters[0]), "got %v", res.Clusters[0])
+		})
 	}
-	want := proto.Clone(existing)
-	res, err := s.PostTranslateModify(t.Context(), &egextension.PostTranslateModifyRequest{
-		Clusters: []*clusterv3.Cluster{existing},
-		Routes:   snapshotOf("gw"),
-	})
-	require.NoError(t, err)
-	require.Len(t, res.Clusters, 1)
-	require.True(t, proto.Equal(want, res.Clusters[0]), "got %v", res.Clusters[0])
 }

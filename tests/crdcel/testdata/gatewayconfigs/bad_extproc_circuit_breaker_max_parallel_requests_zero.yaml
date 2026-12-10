@@ -6,7 +6,7 @@
 apiVersion: aigateway.envoyproxy.io/v1beta1
 kind: GatewayConfig
 metadata:
-  name: bad-extproc-circuit-breaker-zero
+  name: bad-extproc-circuit-breaker-max-parallel-requests-zero
   namespace: default
 spec:
   extProc:

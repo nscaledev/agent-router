@@ -143,11 +143,19 @@ func TestGatewayConfigs(t *testing.T) {
 		},
 		{name: "extproc_circuit_breaker.yaml"},
 		{
-			name:   "bad_extproc_circuit_breaker_zero.yaml",
+			name:   "bad_extproc_circuit_breaker_max_parallel_requests_zero.yaml",
 			expErr: "spec.extProc.circuitBreaker.maxParallelRequests: Invalid value: 0: spec.extProc.circuitBreaker.maxParallelRequests in body should be greater than or equal to 1",
 		},
 		{
-			name:   "bad_extproc_circuit_breaker_over_uint32.yaml",
+			name:   "bad_extproc_circuit_breaker_max_parallel_requests_over_uint32.yaml",
+			expErr: "spec.extProc.circuitBreaker.maxParallelRequests: Invalid value: 4294967296: spec.extProc.circuitBreaker.maxParallelRequests in body should be less than or equal to 4294967295",
+		},
+		{
+			name:   "bad_extproc_circuit_breaker_max_pending_requests_zero.yaml",
+			expErr: "spec.extProc.circuitBreaker.maxPendingRequests: Invalid value: 0: spec.extProc.circuitBreaker.maxPendingRequests in body should be greater than or equal to 1",
+		},
+		{
+			name:   "bad_extproc_circuit_breaker_max_pending_requests_over_uint32.yaml",
 			expErr: "spec.extProc.circuitBreaker.maxPendingRequests: Invalid value: 4294967296: spec.extProc.circuitBreaker.maxPendingRequests in body should be less than or equal to 4294967295",
 		},
 	} {

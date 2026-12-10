@@ -22,8 +22,9 @@ import (
 )
 
 // Test_ExtProcCircuitBreaker checks that the GatewayConfig's extProc.circuitBreaker reaches the
-// ai-gateway-extproc-uds cluster of a running Envoy, and that changing only those limits
-// updates the same Envoy pod without restarting anything.
+// ai-gateway-extproc-uds cluster of a running Envoy, that changing only those limits updates
+// the same Envoy pod without restarting anything, and that deleting the GatewayConfig restores
+// the defaults.
 func Test_ExtProcCircuitBreaker(t *testing.T) {
 	const (
 		manifest      = "testdata/extproc_circuit_breaker.yaml"
@@ -41,7 +42,8 @@ func Test_ExtProcCircuitBreaker(t *testing.T) {
 	e2elib.RequireWaitForGatewayPodReady(t, envoySelector)
 
 	podBefore := envoyPodState(t, envoySelector)
-	t.Logf("Envoy pod before the change: %s", podBefore)
+	generationBefore := envoyDeploymentGeneration(t, envoySelector)
+	t.Logf("Envoy pod before the change: %s, Deployment generation %s", podBefore, generationBefore)
 	admin := portForwardEnvoyAdmin(t, podBefore.name)
 
 	requireEventuallyUDSLimits(t, admin, 9000, 9001)
@@ -50,9 +52,39 @@ func Test_ExtProcCircuitBreaker(t *testing.T) {
 	require.NoError(t, e2elib.Kubectl(t.Context(), "patch", "gatewayconfig", "-n", "default", name,
 		"--type=merge", "-p", `{"spec":{"extProc":{"circuitBreaker":{"maxParallelRequests":9100,"maxPendingRequests":9101}}}}`).Run())
 	requireEventuallyUDSLimits(t, admin, 9100, 9101)
+	requireNoRollout(t, envoySelector, podBefore, generationBefore)
 
-	podAfter := envoyPodState(t, envoySelector)
-	require.Equal(t, podBefore, podAfter, "the Envoy pod must not be replaced or restarted")
+	// Deleting the GatewayConfig restores the defaults on the same pod.
+	require.NoError(t, e2elib.Kubectl(t.Context(), "delete", "gatewayconfig", "-n", "default", name).Run())
+	requireEventuallyUDSLimits(t, admin, 8192, 8192)
+}
+
+// requireNoRollout checks, for long enough that the controller has finished reconciling the
+// workload, that the Envoy Deployment template was not changed and the pod was neither replaced
+// nor restarted. Envoy can show new limits before the controller patches the workload, so a
+// single check right after the limits change could pass ahead of a rollout.
+func requireNoRollout(t *testing.T, selector string, podBefore podState, generationBefore string) {
+	t.Helper()
+	for range 10 {
+		require.Equal(t, generationBefore, envoyDeploymentGeneration(t, selector), "the Envoy Deployment template changed")
+		require.Equal(t, podBefore, envoyPodState(t, selector), "the Envoy pod was replaced or restarted")
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// envoyDeploymentGeneration returns the generation of the Envoy Deployment for the selector,
+// which moves on any change to its pod template.
+func envoyDeploymentGeneration(t *testing.T, selector string) string {
+	t.Helper()
+	cmd := e2elib.Kubectl(t.Context(), "get", "deployment", "-n", e2elib.EnvoyGatewayNamespace, "--selector="+selector,
+		"-o", "jsonpath={.items[*].metadata.generation}")
+	cmd.Stdout = nil
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	generation := strings.TrimSpace(string(out))
+	require.NotEmpty(t, generation)
+	require.NotContains(t, generation, " ", "expected exactly one Envoy Deployment")
+	return generation
 }
 
 type podState struct {

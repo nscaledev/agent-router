@@ -6,9 +6,9 @@
 apiVersion: aigateway.envoyproxy.io/v1beta1
 kind: GatewayConfig
 metadata:
-  name: bad-extproc-circuit-breaker-over-uint32
+  name: bad-extproc-circuit-breaker-max-parallel-requests-over-uint32
   namespace: default
 spec:
   extProc:
     circuitBreaker:
-      maxPendingRequests: 4294967296
+      maxParallelRequests: 4294967296
