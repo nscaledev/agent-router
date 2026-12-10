@@ -11,6 +11,7 @@ import (
 	stdjson "encoding/json" //nolint: depguard // the webhook and reconciler need byte-stable hashing; sonic does not guarantee stable field order.
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -299,14 +300,18 @@ func (b *extProcBuilder) extProcContainerHash(input extProcContainerInput) strin
 
 // extProcSpecForHash returns the extProc spec without the fields that never reach the injected
 // container, so changing them does not roll the workload. The circuit breaker is Envoy cluster
-// config the extension server applies live. Leaving it out also keeps the hash of a GatewayConfig
-// that predates the field unchanged, so an upgrade does not roll existing gateways.
+// config the extension server applies live. A spec left empty hashes like an absent one, so
+// adding or removing a circuit breaker on a GatewayConfig with no other extProc settings does not
+// roll the workload either. A GatewayConfig that predates the field hashes exactly as before.
 func extProcSpecForHash(spec *aigv1b1.GatewayConfigExtProc) *aigv1b1.GatewayConfigExtProc {
-	if spec == nil || spec.CircuitBreaker == nil {
-		return spec
+	if spec == nil {
+		return nil
 	}
 	withoutCB := *spec
 	withoutCB.CircuitBreaker = nil
+	if reflect.DeepEqual(withoutCB, aigv1b1.GatewayConfigExtProc{}) {
+		return nil
+	}
 	return &withoutCB
 }
 

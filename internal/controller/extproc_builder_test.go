@@ -475,13 +475,19 @@ func TestExtProcContainerHash_IgnoresCircuitBreaker(t *testing.T) {
 		require.Equal(t, base, b.extProcContainerHash(withCircuitBreaker(cb)), "circuitBreaker %+v moved the hash", cb)
 	}
 
-	// A GatewayConfig whose extProc sets only the circuit breaker hashes like one with no extProc.
-	onlyCB := &aigv1b1.GatewayConfig{Spec: aigv1b1.GatewayConfigSpec{ExtProc: &aigv1b1.GatewayConfigExtProc{
-		CircuitBreaker: &aigv1b1.GatewayConfigExtProcCircuitBreaker{MaxParallelRequests: ptr.To[int64](9000)},
-	}}}
-	require.Equal(t,
-		b.extProcContainerHash(extProcContainerInput{gatewayConfig: &aigv1b1.GatewayConfig{Spec: aigv1b1.GatewayConfigSpec{ExtProc: &aigv1b1.GatewayConfigExtProc{}}}}),
-		b.extProcContainerHash(extProcContainerInput{gatewayConfig: onlyCB}))
+	// Adding or removing the circuit breaker on a GatewayConfig with no other extProc settings
+	// must not roll pods either: omitted -> configured -> omitted all hash the same.
+	omitted := b.extProcContainerHash(extProcContainerInput{gatewayConfig: &aigv1b1.GatewayConfig{}})
+	for _, extProc := range []*aigv1b1.GatewayConfigExtProc{
+		{CircuitBreaker: &aigv1b1.GatewayConfigExtProcCircuitBreaker{MaxParallelRequests: ptr.To[int64](9000)}},
+		{CircuitBreaker: &aigv1b1.GatewayConfigExtProcCircuitBreaker{}},
+		{},
+	} {
+		require.Equal(t, omitted, b.extProcContainerHash(extProcContainerInput{
+			gatewayConfig: &aigv1b1.GatewayConfig{Spec: aigv1b1.GatewayConfigSpec{ExtProc: extProc}},
+		}), "extProc %+v moved the hash", extProc)
+	}
+	require.Equal(t, omitted, b.extProcContainerHash(extProcContainerInput{}), "no GatewayConfig at all")
 
 	// The container inputs beside it still move the hash, and the fixture is not mutated.
 	changed := withCircuitBreaker(&aigv1b1.GatewayConfigExtProcCircuitBreaker{MaxParallelRequests: ptr.To[int64](9000)})
