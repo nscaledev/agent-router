@@ -4766,7 +4766,14 @@ func TestGatewayController_getObjectsForGatewaySameNamespace(t *testing.T) {
 func TestGatewayController_stampGatewayConfigHash(t *testing.T) {
 	fakeClient := requireNewFakeClientWithIndexes(t)
 	c := newTestGatewayController(fakeClient, fake2.NewClientset(), logr.Discard(), "ns", "img", "info", false, nil, true)
-	gw := &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "ns"}}
+	// Envoy Gateway carries only gateway.envoyproxy.io/ annotations into its IR, as virtual host
+	// metadata. A hash under any other prefix changes nothing Envoy Gateway translates, so it
+	// would never re-run PostTranslateModify.
+	require.True(t, strings.HasPrefix(gatewayConfigHashAnnotationKey, "gateway.envoyproxy.io/"))
+	// A Gateway stamped by an earlier release carries the old, inert key, which is removed.
+	gw := &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "ns", Annotations: map[string]string{
+		legacyGatewayConfigHashAnnotationKey: "0123456789abcdef",
+	}}}
 	require.NoError(t, fakeClient.Create(t.Context(), gw))
 
 	gwConfig := &aigv1b1.GatewayConfig{
@@ -4782,6 +4789,7 @@ func TestGatewayController_stampGatewayConfigHash(t *testing.T) {
 	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(gw), &stored))
 	first := stored.Annotations[gatewayConfigHashAnnotationKey]
 	require.Len(t, first, 16)
+	require.NotContains(t, stored.Annotations, legacyGatewayConfigHashAnnotationKey)
 
 	// Same spec: no change.
 	require.NoError(t, c.stampGatewayConfigHash(t.Context(), &stored, gwConfig))
@@ -4801,6 +4809,14 @@ func TestGatewayController_stampGatewayConfigHash(t *testing.T) {
 	var cleared gwapiv1.Gateway
 	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(gw), &cleared))
 	require.NotContains(t, cleared.Annotations, gatewayConfigHashAnnotationKey)
+
+	// Only the old key, with an unchanged config: still migrated.
+	cleared.Annotations = map[string]string{legacyGatewayConfigHashAnnotationKey: "0123456789abcdef"}
+	require.NoError(t, fakeClient.Update(t.Context(), &cleared))
+	require.NoError(t, c.stampGatewayConfigHash(t.Context(), &cleared, nil))
+	var migrated gwapiv1.Gateway
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(gw), &migrated))
+	require.NotContains(t, migrated.Annotations, legacyGatewayConfigHashAnnotationKey)
 }
 
 func TestGatewayController_warnUndeclaredMetadataNamespaces(t *testing.T) {

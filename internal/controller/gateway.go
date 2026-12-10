@@ -1569,12 +1569,20 @@ func (c *GatewayController) warnUndeclaredMetadataNamespaces(ec *filterapi.Confi
 }
 
 // gatewayConfigHashAnnotationKey carries a hash of the referenced GatewayConfig spec; see
-// stampGatewayConfigHash.
-const gatewayConfigHashAnnotationKey = "aigateway.envoyproxy.io/gateway-config-hash"
+// stampGatewayConfigHash. It must keep the gateway.envoyproxy.io/ prefix: Envoy Gateway copies only
+// those Gateway annotations into its IR, as virtual host metadata, so only a change under that
+// prefix makes it re-translate and re-run the extension server's PostTranslateModify. The
+// metadata lands in the route configuration, so the update does not drain listeners.
+const gatewayConfigHashAnnotationKey = egAnnotationPrefix + "ai-gateway-config-hash"
+
+// legacyGatewayConfigHashAnnotationKey is the key earlier releases stamped the hash under.
+// Envoy Gateway ignores it, so a GatewayConfig change never reached Envoy through it; it is
+// removed whenever the hash is stamped.
+const legacyGatewayConfigHashAnnotationKey = "aigateway.envoyproxy.io/gateway-config-hash"
 
 // stampGatewayConfigHash writes a hash of the GatewayConfig spec into a Gateway annotation, so a
-// config change updates a resource Envoy Gateway watches. The annotation is removed when no
-// config is referenced.
+// config change updates the Envoy Gateway IR and Envoy Gateway re-translates. The annotation is
+// removed when no config is referenced.
 func (c *GatewayController) stampGatewayConfigHash(ctx context.Context, gw *gwapiv1.Gateway, gwConfig *aigv1b1.GatewayConfig) error {
 	var desired string
 	if gwConfig != nil {
@@ -1585,10 +1593,12 @@ func (c *GatewayController) stampGatewayConfigHash(ctx context.Context, gw *gwap
 		sum := sha256.Sum256(marshaled)
 		desired = hex.EncodeToString(sum[:8])
 	}
-	if gw.Annotations[gatewayConfigHashAnnotationKey] == desired {
+	_, hasLegacy := gw.Annotations[legacyGatewayConfigHashAnnotationKey]
+	if gw.Annotations[gatewayConfigHashAnnotationKey] == desired && !hasLegacy {
 		return nil
 	}
 	patch := client.MergeFrom(gw.DeepCopy())
+	delete(gw.Annotations, legacyGatewayConfigHashAnnotationKey)
 	if desired == "" {
 		delete(gw.Annotations, gatewayConfigHashAnnotationKey)
 	} else {
