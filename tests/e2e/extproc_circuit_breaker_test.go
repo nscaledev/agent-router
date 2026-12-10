@@ -47,11 +47,13 @@ func Test_ExtProcCircuitBreaker(t *testing.T) {
 	admin := portForwardEnvoyAdmin(t, podBefore.name)
 
 	requireEventuallyUDSLimits(t, admin, 9000, 9001)
+	reconcileBefore := envoyPodReconcileUUID(t, envoySelector)
 
 	// Change only the limits: no other resource moves, so nothing else can trigger the update.
 	require.NoError(t, e2elib.Kubectl(t.Context(), "patch", "gatewayconfig", "-n", "default", name,
 		"--type=merge", "-p", `{"spec":{"extProc":{"circuitBreaker":{"maxParallelRequests":9100,"maxPendingRequests":9101}}}}`).Run())
 	requireEventuallyUDSLimits(t, admin, 9100, 9101)
+	requireWorkloadReconciledSince(t, envoySelector, reconcileBefore)
 	requireNoRollout(t, envoySelector, podBefore, generationBefore)
 
 	// Deleting the GatewayConfig restores the defaults on the same pod.
@@ -59,16 +61,40 @@ func Test_ExtProcCircuitBreaker(t *testing.T) {
 	requireEventuallyUDSLimits(t, admin, 8192, 8192)
 }
 
-// requireNoRollout checks, for long enough that the controller has finished reconciling the
-// workload, that the Envoy Deployment template was not changed and the pod was neither replaced
-// nor restarted. Envoy can show new limits before the controller patches the workload, so a
-// single check right after the limits change could pass ahead of a rollout.
+// requireWorkloadReconciledSince waits until the Gateway controller has annotated the Envoy pod
+// with a new reconcile UUID. The controller writes that annotation and then, in the same call,
+// patches the Deployment template if the extproc hash changed, so once the UUID moves any rollout
+// the change caused has already been requested.
+func requireWorkloadReconciledSince(t *testing.T, selector, uuidBefore string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return envoyPodReconcileUUID(t, selector) != uuidBefore
+	}, 2*time.Minute, 2*time.Second, "the Gateway controller did not reconcile the Envoy workload")
+}
+
+// envoyPodReconcileUUID returns the UUID the Gateway controller last stamped on the Envoy pod.
+func envoyPodReconcileUUID(t *testing.T, selector string) string {
+	t.Helper()
+	cmd := e2elib.Kubectl(t.Context(), "get", "pod", "-n", e2elib.EnvoyGatewayNamespace, "--selector="+selector,
+		"-o", `jsonpath={.items[*].metadata.annotations.aigateway\.envoyproxy\.io/uuid}`)
+	cmd.Stdout = nil
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	return strings.TrimSpace(string(out))
+}
+
+// requireNoRollout checks, over a window after the controller reconciled the change, that the
+// Envoy Deployment template was not changed and the pod was neither replaced nor restarted.
+// Envoy can show new limits before the controller patches the workload, so a single check right
+// after the limits change could pass ahead of a rollout.
 func requireNoRollout(t *testing.T, selector string, podBefore podState, generationBefore string) {
 	t.Helper()
-	for range 10 {
+	for i := range 10 {
+		if i > 0 {
+			time.Sleep(3 * time.Second)
+		}
 		require.Equal(t, generationBefore, envoyDeploymentGeneration(t, selector), "the Envoy Deployment template changed")
 		require.Equal(t, podBefore, envoyPodState(t, selector), "the Envoy pod was replaced or restarted")
-		time.Sleep(3 * time.Second)
 	}
 }
 

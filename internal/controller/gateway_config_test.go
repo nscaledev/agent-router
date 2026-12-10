@@ -316,8 +316,11 @@ func TestGatewayConfigController_ReconcileDeletedNotifiesReferencingGateways(t *
 	})
 	require.NoError(t, err)
 	require.Equal(t, ctrl.Result{}, result)
+	// Notifications are sent before Reconcile returns, so the channel holds all of them now.
+	require.Len(t, eventCh.Ch, 1, "only the same-namespace Gateway naming the deleted config is notified")
 	events := eventCh.RequireItemsEventually(t, 1)
 	require.Equal(t, "referencing", events[0].Name)
+	require.Equal(t, "default", events[0].Namespace)
 }
 
 func TestGatewayConfigController_ListErrorSetsNotAcceptedStatus(t *testing.T) {
