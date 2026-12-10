@@ -1,0 +1,102 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+
+# A Gateway whose GatewayConfig sets the circuit breaker on the ai-gateway-extproc-uds cluster.
+# extproc_circuit_breaker_test.go changes only those limits mid-test and checks the running
+# Envoy picks them up without a restart.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: envoy-ai-gateway-extproc-circuit-breaker
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: envoy-ai-gateway-extproc-circuit-breaker
+  namespace: default
+  annotations:
+    aigateway.envoyproxy.io/gateway-config: envoy-ai-gateway-extproc-circuit-breaker
+spec:
+  gatewayClassName: envoy-ai-gateway-extproc-circuit-breaker
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: envoy-ai-gateway-extproc-circuit-breaker
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: envoy-ai-gateway-extproc-circuit-breaker
+  namespace: default
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        container:
+          # Clear the default memory/cpu requirements for local tests.
+          resources: {}
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: envoy-ai-gateway-extproc-circuit-breaker
+  namespace: default
+spec:
+  extProc:
+    circuitBreaker:
+      maxParallelRequests: 9000
+      maxPendingRequests: 9001
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIGatewayRoute
+metadata:
+  name: envoy-ai-gateway-extproc-circuit-breaker
+  namespace: default
+spec:
+  parentRefs:
+    - name: envoy-ai-gateway-extproc-circuit-breaker
+      kind: Gateway
+      group: gateway.networking.k8s.io
+  rules:
+    - matches:
+        - headers:
+            - type: Exact
+              name: x-ai-eg-model
+              value: extproc-circuit-breaker-model
+      backendRefs:
+        - name: envoy-ai-gateway-extproc-circuit-breaker
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIServiceBackend
+metadata:
+  name: envoy-ai-gateway-extproc-circuit-breaker
+  namespace: default
+spec:
+  schema:
+    name: OpenAI
+  backendRef:
+    name: envoy-ai-gateway-extproc-circuit-breaker
+    kind: Backend
+    group: gateway.envoyproxy.io
+---
+# No request is sent in this test; the backend only has to make the route valid.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: envoy-ai-gateway-extproc-circuit-breaker
+  namespace: default
+spec:
+  endpoints:
+    - fqdn:
+        hostname: envoy-ai-gateway-basic-testupstream.default.svc.cluster.local
+        port: 80
