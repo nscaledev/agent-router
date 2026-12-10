@@ -19,8 +19,14 @@ import (
 )
 
 // clusterRefInferencePool generates a unique reference for an InferencePool cluster.
-func clusterRefInferencePool(namespace, name, serviceName string, servicePort uint32, bodyMode, allowModeOverride, endpointPickerKeepalive string) string {
-	return fmt.Sprintf("%s/%s/%s/%d/%s/%s/%s", namespace, name, serviceName, servicePort, bodyMode, allowModeOverride, endpointPickerKeepalive)
+func clusterRefInferencePool(namespace, name, serviceName string, servicePort uint32, bodyMode, allowModeOverride, endpointPickerKeepalive, standbyServiceName string) string {
+	ref := fmt.Sprintf("%s/%s/%s/%d/%s/%s/%s", namespace, name, serviceName, servicePort, bodyMode, allowModeOverride, endpointPickerKeepalive)
+	if standbyServiceName == "" {
+		// A pool without a standby keeps the reference it has without one. The reference is part
+		// of the cluster, and a cluster that changed would be replaced on the proxies.
+		return ref
+	}
+	return fmt.Sprintf("%s/%s", ref, standbyServiceName)
 }
 
 // PostClusterModify is called by Envoy Gateway to allow extensions to modify clusters after they are generated.
