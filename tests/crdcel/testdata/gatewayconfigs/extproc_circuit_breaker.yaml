@@ -1,0 +1,15 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: extproc-circuit-breaker
+  namespace: default
+spec:
+  extProc:
+    circuitBreaker:
+      maxParallelRequests: 4294967295
+      maxPendingRequests: 1

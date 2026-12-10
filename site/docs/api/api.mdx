@@ -3199,6 +3199,7 @@ MCPRouteList contains a list of MCPRoute.
 - [GCPServiceAccountImpersonationConfig](#github-com-envoyproxy-ai-gateway-api-v1beta1-gcpserviceaccountimpersonationconfig)
 - [GCPWorkloadIdentityFederationConfig](#github-com-envoyproxy-ai-gateway-api-v1beta1-gcpworkloadidentityfederationconfig)
 - [GatewayConfigExtProc](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextproc)
+- [GatewayConfigExtProcCircuitBreaker](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextproccircuitbreaker)
 - [GatewayConfigForwardProxy](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigforwardproxy)
 - [GatewayConfigSpec](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigspec)
 - [GatewayConfigStatus](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigstatus)
@@ -4301,6 +4302,38 @@ GatewayConfigExtProc holds configuration for the external processor.
   type="string array"
   required="false"
   description="MetadataForwardingNamespaces lists the untyped dynamic metadata namespaces Envoy forwards<br />to the external processor for this Gateway's AI traffic. A BackendSecurityPolicy using<br />credentialOverride.fromDynamicMetadata receives metadata only from a namespace listed here.<br />Under Envoy Gateway's mergeGateways, every Gateway in the class shares one Envoy, so a<br />namespace any one of them declares is forwarded for all of their AI traffic."
+/><ApiField
+  name="circuitBreaker"
+  type="[GatewayConfigExtProcCircuitBreaker](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextproccircuitbreaker)"
+  required="false"
+  description="CircuitBreaker sets the circuit breaker on the cluster Envoy uses to reach the external<br />processor sidecar. Every in-flight AI request holds a stream on that cluster, so these<br />limits cap the concurrent AI requests each Envoy pod can serve. Above them, Envoy cannot<br />reach the external processor and the request fails.<br />The limits apply to each Envoy pod separately. A change takes effect without restarting<br />Envoy.<br />Under Envoy Gateway's mergeGateways, every Gateway in the class shares one Envoy and one<br />such cluster, so for each limit the largest value any of their GatewayConfigs sets applies<br />to all of them."
+/>
+
+
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextproccircuitbreaker">GatewayConfigExtProcCircuitBreaker</a>
+
+
+
+**Appears in:**
+- [GatewayConfigExtProc](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextproc)
+
+GatewayConfigExtProcCircuitBreaker holds the circuit-breaker limits on the cluster Envoy uses
+to reach the external processor sidecar.
+
+##### Fields
+
+
+
+<ApiField
+  name="maxParallelRequests"
+  type="integer"
+  required="false"
+  description="MaxParallelRequests is the maximum number of requests Envoy keeps open to the external<br />processor at once, which is Envoy's max_requests circuit-breaker threshold. Defaults to<br />8192 when unset; Envoy's own default is 1024."
+/><ApiField
+  name="maxPendingRequests"
+  type="integer"
+  required="false"
+  description="MaxPendingRequests is the maximum number of requests that may wait for a connection to<br />the external processor, which is Envoy's max_pending_requests circuit-breaker threshold.<br />Requests wait, for example, while Envoy opens its first connection to a new sidecar.<br />Defaults to 8192 when unset; Envoy's own default is 1024."
 />
 
 

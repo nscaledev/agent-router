@@ -141,6 +141,15 @@ func TestGatewayConfigs(t *testing.T) {
 			name:   "bad_metadata_forwarding_namespace.yaml",
 			expErr: "metadata namespaces may only contain letters, digits, '.', '_', '/' and '-'",
 		},
+		{name: "extproc_circuit_breaker.yaml"},
+		{
+			name:   "bad_extproc_circuit_breaker_zero.yaml",
+			expErr: "spec.extProc.circuitBreaker.maxParallelRequests: Invalid value: 0: spec.extProc.circuitBreaker.maxParallelRequests in body should be greater than or equal to 1",
+		},
+		{
+			name:   "bad_extproc_circuit_breaker_over_uint32.yaml",
+			expErr: "spec.extProc.circuitBreaker.maxPendingRequests: Invalid value: 4294967296: spec.extProc.circuitBreaker.maxPendingRequests in body should be less than or equal to 4294967295",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := testdata.ReadFile(path.Join("testdata/gatewayconfigs", tc.name))

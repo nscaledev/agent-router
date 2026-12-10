@@ -109,6 +109,44 @@ type GatewayConfigExtProc struct {
 	// +kubebuilder:validation:items:MaxLength=256
 	// +kubebuilder:validation:XValidation:rule="self.all(n, n.matches('^[A-Za-z0-9._/-]+$'))",message="metadata namespaces may only contain letters, digits, '.', '_', '/' and '-'"
 	MetadataForwardingNamespaces []string `json:"metadataForwardingNamespaces,omitempty"`
+
+	// CircuitBreaker sets the circuit breaker on the cluster Envoy uses to reach the external
+	// processor sidecar. Every in-flight AI request holds a stream on that cluster, so these
+	// limits cap the concurrent AI requests each Envoy pod can serve. Above them, Envoy cannot
+	// reach the external processor and the request fails.
+	//
+	// The limits apply to each Envoy pod separately. A change takes effect without restarting
+	// Envoy.
+	//
+	// Under Envoy Gateway's mergeGateways, every Gateway in the class shares one Envoy and one
+	// such cluster, so for each limit the largest value any of their GatewayConfigs sets applies
+	// to all of them.
+	//
+	// +optional
+	CircuitBreaker *GatewayConfigExtProcCircuitBreaker `json:"circuitBreaker,omitempty"`
+}
+
+// GatewayConfigExtProcCircuitBreaker holds the circuit-breaker limits on the cluster Envoy uses
+// to reach the external processor sidecar.
+type GatewayConfigExtProcCircuitBreaker struct {
+	// MaxParallelRequests is the maximum number of requests Envoy keeps open to the external
+	// processor at once, which is Envoy's max_requests circuit-breaker threshold. Defaults to
+	// 8192 when unset; Envoy's own default is 1024.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=4294967295
+	MaxParallelRequests *int64 `json:"maxParallelRequests,omitempty"`
+
+	// MaxPendingRequests is the maximum number of requests that may wait for a connection to
+	// the external processor, which is Envoy's max_pending_requests circuit-breaker threshold.
+	// Requests wait, for example, while Envoy opens its first connection to a new sidecar.
+	// Defaults to 8192 when unset; Envoy's own default is 1024.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=4294967295
+	MaxPendingRequests *int64 `json:"maxPendingRequests,omitempty"`
 }
 
 // GatewayConfigForwardProxy configures an HTTP CONNECT forward proxy for upstream egress.
