@@ -158,6 +158,13 @@ func TestServerPostTranslateModify(t *testing.T) {
 		require.Len(t, res.Clusters, 2)
 		require.Equal(t, "foo", res.Clusters[0].Name)
 		require.Equal(t, extProcUDSClusterName, res.Clusters[1].Name)
+		// Envoy's default circuit breaker allows 1,024 concurrent requests per cluster; each
+		// in-flight request holds a stream on this cluster, so the default would cap the Envoy pod.
+		thresholds := res.Clusters[1].GetCircuitBreakers().GetThresholds()
+		require.Len(t, thresholds, 1)
+		require.Equal(t, corev3.RoutingPriority_DEFAULT, thresholds[0].GetPriority())
+		require.Equal(t, uint32(8192), thresholds[0].GetMaxRequests().GetValue())
+		require.Equal(t, uint32(8192), thresholds[0].GetMaxPendingRequests().GetValue())
 	})
 }
 
