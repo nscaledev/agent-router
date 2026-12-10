@@ -166,11 +166,17 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal HttpProtocolOptions to Any: %w", err)
 		}
+		var circuitBreakers *clusterv3.CircuitBreakers
+		if circuitBreakers, err = s.extProcUDSCircuitBreakers(ctx, req.Routes); err != nil {
+			return nil, fmt.Errorf("failed to resolve the extproc UDS cluster circuit breaker: %w", err)
+		}
 		req.Clusters = append(req.Clusters, &clusterv3.Cluster{
 			Name:                 extProcUDSClusterName,
 			ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: clusterv3.Cluster_STATIC},
 			// https://github.com/envoyproxy/gateway/blob/932b8b155fa562ae917da19b497a4370733478f1/api/v1alpha1/timeout_types.go#L25
 			ConnectTimeout: &durationpb.Duration{Seconds: 10},
+			// Every in-flight AI request holds a stream on this cluster; see extProcUDSCircuitBreakers.
+			CircuitBreakers: circuitBreakers,
 			TypedExtensionProtocolOptions: map[string]*anypb.Any{
 				"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": poAny,
 			},
