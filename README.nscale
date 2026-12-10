@@ -24,7 +24,7 @@ rewritten to point at the Harbor images before it is packaged.
 How the branch is built
 -----------------------
 
-The branch is six layers. Commit SHAs are on this branch; "from" gives the commit it was cherry-picked from
+The branch is seven layers. Commit SHAs are on this branch; "from" gives the commit it was cherry-picked from
 (`git cherry-pick -x` records it in each commit message).
 
 ```
@@ -34,6 +34,7 @@ upstream release/v1.2 (v1.2.1, 45ccd9fe)
   + embedding passthrough fixes  9 commits, the fork's own
   + release tag format           1 commit
   + fixes after rc2-nscale.1     6 commits, from upstream main and the fork's main
+  + fixes after nscale.1         2 commits, from the fork's main
 ```
 
 
@@ -239,6 +240,25 @@ dependency bumps. Each upstream commit applied cleanly except `62c65a3b` (see be
   than changing the shipped images.
 
 
+7. Fixes added after v1.2.1-nscale.1
+------------------------------------
+
+Fixes merged after `v1.2.1-nscale.1` was tagged.
+
+- `b222d9a6`, from `4a10903f`: the InferencePool annotation
+  `aigateway.envoyproxy.io/endpoint-picker-http2-keepalive`.
+  Why: a connection to an endpoint picker whose node stopped answering was never closed, so requests kept
+  waiting on it after a replacement picker was serving. Off unless a pool asks for it. A port of an open
+  upstream pull request; it retires with the upstream release that contains it.
+
+- `a230f75a`, from `75ec4a9b` (#118, squashed): the InferencePool annotation
+  `aigateway.envoyproxy.io/standby-endpoint-picker-service`.
+  Why: with one endpoint picker, every request to a pool fails while that picker is down. The annotation
+  names a second picker; the gateway health-checks both on the picker's gRPC health port and sends new
+  requests to the standby while the pool's own is unhealthy. Off unless a pool asks for it. Not proposed
+  upstream yet, so this entry has no named replacement.
+
+
 Not included
 ------------
 
@@ -252,7 +272,7 @@ Cutting the next release
 ------------------------
 
 When upstream tags a later v1.2 patch, rebuild the branch on the new upstream `release/v1.2` and reapply layers
-2 to 6. Drop any layer 3 commit that upstream has backported, and any layer 4 commit that upstream has merged.
+2 to 7. Drop any layer 3 commit that upstream has backported, and any layer 4 commit that upstream has merged.
 If the new tag is on the commit this branch is already built on, as v1.2.1 was on v1.2.1-rc2, there is nothing
 to rebuild. Then increment the `-nscale.<n>` number, or reset it to 1 for a new upstream version, and update this
 file.
