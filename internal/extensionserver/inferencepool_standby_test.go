@@ -15,6 +15,7 @@ import (
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
+	rawbufferv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/raw_buffer/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
@@ -99,6 +100,8 @@ func TestBuildExtProcClusterForInferencePoolEndpointPicker_Standby(t *testing.T)
 		require.Nil(t, off.OutlierDetection)
 		require.Empty(t, off.TransportSocketMatches)
 		require.Equal(t, 10*time.Second, off.ConnectTimeout.AsDuration())
+		_, _, healthCheckPort := endpointPickerAddress(t, off.LoadAssignment.Endpoints[0])
+		require.Zero(t, healthCheckPort)
 	})
 
 	// An annotation value that cannot name a standby must leave the pool exactly as it is without
@@ -122,23 +125,25 @@ func TestBuildExtProcClusterForInferencePoolEndpointPicker_Standby(t *testing.T)
 		host, port, healthCheckPort := endpointPickerAddress(t, primary)
 		require.Equal(t, "test-epp.test-ns.svc", host)
 		require.Equal(t, uint32(9102), port)
-		require.Zero(t, healthCheckPort)
+		require.Equal(t, uint32(9003), healthCheckPort)
 
 		require.Equal(t, uint32(1), standbyTier.Priority)
 		host, port, healthCheckPort = endpointPickerAddress(t, standbyTier)
 		// The standby is looked up in the pool's namespace, whatever the annotation says.
 		require.Equal(t, "test-epp-standby.test-ns.svc", host)
 		require.Equal(t, uint32(9102), port)
-		require.Zero(t, healthCheckPort)
+		// Requests go to the pool's endpoint picker port, health checks to the health port.
+		require.Equal(t, uint32(9003), healthCheckPort)
 
 		// Both stay names for Envoy to resolve, so a standby Service can come and go.
 		require.Equal(t, clusterv3.Cluster_STRICT_DNS, on.GetType())
 	})
 
-	t.Run("health checks are gRPC, on the endpoint picker port, on a new connection each time", func(t *testing.T) {
+	t.Run("health checks are gRPC, on the health port, on a new connection each time", func(t *testing.T) {
 		require.Len(t, on.HealthChecks, 1)
 		hc := on.HealthChecks[0]
-		// The ext_proc service itself, which is what the endpoint picker port serves.
+		// The ext_proc service, which the health port answers for only while the endpoint picker
+		// can route.
 		require.Equal(t, "envoy.service.ext_proc.v3.ExternalProcessor", hc.GetGrpcHealthCheck().GetServiceName())
 		require.Equal(t, time.Second, hc.Interval.AsDuration())
 		require.Equal(t, time.Second, hc.Timeout.AsDuration())
@@ -147,12 +152,25 @@ func TestBuildExtProcClusterForInferencePoolEndpointPicker_Standby(t *testing.T)
 		require.Equal(t, uint32(2), hc.HealthyThreshold.GetValue())
 		require.NotNil(t, hc.ReuseConnection)
 		require.False(t, hc.ReuseConnection.GetValue())
+	})
 
-		// A check uses the socket ext_proc traffic uses: the cluster's own TLS socket, with no
-		// socket of its own to select. It offers h2, as a gRPC server expects on TLS.
-		require.Nil(t, hc.TransportSocketMatchCriteria)
-		require.Empty(t, on.TransportSocketMatches)
-		require.Equal(t, []string{"h2"}, hc.GetTlsOptions().GetAlpnProtocols())
+	t.Run("health checks are plaintext, requests keep the cluster's TLS socket", func(t *testing.T) {
+		hc := on.HealthChecks[0]
+		// The health port is plaintext: a check selects a plaintext socket and asks for no TLS.
+		require.Nil(t, hc.TlsOptions)
+		require.Len(t, on.TransportSocketMatches, 1)
+		match := on.TransportSocketMatches[0]
+		require.Equal(t, "envoy.transport_sockets.raw_buffer", match.TransportSocket.Name)
+		require.NoError(t, match.TransportSocket.GetTypedConfig().UnmarshalTo(&rawbufferv3.RawBuffer{}))
+		require.NotEmpty(t, match.Match.GetFields())
+		require.True(t, proto.Equal(match.Match, hc.TransportSocketMatchCriteria),
+			"the health check must select the plaintext socket, and nothing else")
+
+		// Requests select a socket by endpoint metadata. No endpoint has any, so none matches the
+		// plaintext socket and every request uses the cluster's own socket, which is still TLS.
+		for _, locality := range on.LoadAssignment.Endpoints {
+			require.Nil(t, locality.LbEndpoints[0].Metadata)
+		}
 		require.Equal(t, "envoy.transport_sockets.tls", on.TransportSocket.Name)
 		require.NoError(t, on.TransportSocket.GetTypedConfig().UnmarshalTo(&tlsv3.UpstreamTlsContext{}))
 		require.True(t, proto.Equal(off.TransportSocket, on.TransportSocket))
@@ -183,6 +201,7 @@ func TestBuildExtProcClusterForInferencePoolEndpointPicker_Standby(t *testing.T)
 		c.LoadAssignment = off.LoadAssignment
 		c.ConnectTimeout = off.ConnectTimeout
 		c.HealthChecks = nil
+		c.TransportSocketMatches = nil
 		c.OutlierDetection = nil
 		require.True(t, proto.Equal(off, c))
 	})
@@ -196,7 +215,7 @@ func TestBuildExtProcClusterForInferencePoolEndpointPicker_Standby(t *testing.T)
 		for _, locality := range c.LoadAssignment.Endpoints {
 			_, port, healthCheckPort := endpointPickerAddress(t, locality)
 			require.Equal(t, uint32(defaultEndpointPickerPort), port)
-			require.Zero(t, healthCheckPort)
+			require.Equal(t, uint32(9003), healthCheckPort)
 		}
 	})
 }
@@ -375,7 +394,7 @@ func TestPostTranslateModify_StandbyEndpointPicker(t *testing.T) {
 		host, port, healthCheckPort := endpointPickerAddress(t, c.LoadAssignment.Endpoints[1])
 		require.Equal(t, "test-epp-standby.test-ns.svc", host)
 		require.Equal(t, uint32(9002), port)
-		require.Zero(t, healthCheckPort)
+		require.Equal(t, uint32(9003), healthCheckPort)
 		require.Len(t, c.HealthChecks, 1)
 	})
 

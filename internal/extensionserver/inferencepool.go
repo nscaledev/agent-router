@@ -19,6 +19,7 @@ import (
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	httpconnectionmanagerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	rawbufferv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/raw_buffer/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	upstreamsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
@@ -318,17 +319,30 @@ func buildExtProcClusterForInferencePoolEndpointPicker(pool *gwaiev1.InferencePo
 	}
 
 	if standbyServiceName, ok := standbyEndpointPickerFromAnnotations(pool); ok {
-		addStandbyEndpointPicker(c, pool, standbyServiceName)
+		if err := addStandbyEndpointPicker(c, pool, standbyServiceName); err != nil {
+			return nil, err
+		}
 	}
 
 	return c, nil
 }
 
 const (
+	// endpointPickerHealthCheckPort is the port health checks go to: the gRPC health port of the
+	// Gateway API Inference Extension endpoint picker, which is where it reports whether it can
+	// route. It is the default of the endpoint picker's --grpc-health-port.
+	//
+	// The endpoint picker can also answer health checks on the port ext_proc is served on, with
+	// --health-checking. That answer is set to SERVING once at startup and never changes, so it
+	// shows that the port answers and nothing more.
+	endpointPickerHealthCheckPort = 9003
 	// endpointPickerHealthCheckService is the gRPC health service a health check asks for: the
-	// ext_proc service itself, on the port that serves it. The Gateway API Inference Extension
-	// endpoint picker answers for it there when it runs with --health-checking.
+	// ext_proc service. On its health port the endpoint picker answers SERVING for it only while
+	// its pool has synced, its plugins are ready and it is not shutting down.
 	endpointPickerHealthCheckService = "envoy.service.ext_proc.v3.ExternalProcessor"
+	// endpointPickerHealthCheckSocketMatch is the name of the plaintext transport socket, and the
+	// key health checks select it by.
+	endpointPickerHealthCheckSocketMatch = "endpoint-picker-health-check"
 	// endpointPickerHealthCheckPeriod is both the interval between two health checks of one
 	// endpoint picker and the time one check may take.
 	endpointPickerHealthCheckPeriod = time.Second
@@ -355,7 +369,7 @@ const (
 // streams, and so the requests, that are open on it. So adding or removing the annotation on a
 // pool that is serving resets its requests once, while the standby Service coming or going under
 // an annotation that is already there resets nothing: the name only starts or stops resolving.
-func addStandbyEndpointPicker(c *clusterv3.Cluster, pool *gwaiev1.InferencePool, standbyServiceName string) {
+func addStandbyEndpointPicker(c *clusterv3.Cluster, pool *gwaiev1.InferencePool, standbyServiceName string) error {
 	standbyDNSName := fmt.Sprintf("%s.%s.svc", standbyServiceName, pool.GetNamespace())
 	endpoint := func(host string) *endpointv3.LbEndpoint {
 		return &endpointv3.LbEndpoint{
@@ -372,6 +386,7 @@ func addStandbyEndpointPicker(c *clusterv3.Cluster, pool *gwaiev1.InferencePool,
 							},
 						},
 					},
+					HealthCheckConfig: &endpointv3.Endpoint_HealthCheckConfig{PortValue: endpointPickerHealthCheckPort},
 				},
 			},
 		}
@@ -382,9 +397,27 @@ func addStandbyEndpointPicker(c *clusterv3.Cluster, pool *gwaiev1.InferencePool,
 	}
 	c.ConnectTimeout = durationpb.New(endpointPickerStandbyConnectTimeout)
 
-	// Health checks go to the port and over the TLS socket that ext_proc itself uses, so an endpoint
-	// picker is healthy exactly when Envoy can reach the thing it is about to call. Nothing but the
-	// endpoint picker port has to be open between Envoy and an endpoint picker.
+	// Health checks go to the endpoint picker's health port, not to the port ext_proc is served
+	// on, so an endpoint picker that answers but cannot route is unhealthy too. That port is
+	// plaintext, while the cluster's transport socket is TLS for ext_proc. Health checks carry
+	// this match so that they, and only they, use a plaintext socket: an endpoint has no metadata
+	// to match, so requests keep the cluster's own socket.
+	plaintextMatch, err := structpb.NewStruct(map[string]any{endpointPickerHealthCheckSocketMatch: "plaintext"})
+	if err != nil {
+		return fmt.Errorf("failed to build health check match for InferencePool cluster %s: %w", c.Name, err)
+	}
+	rawBuffer, err := toAny(&rawbufferv3.RawBuffer{})
+	if err != nil {
+		return fmt.Errorf("failed to build plaintext socket for InferencePool cluster %s: %w", c.Name, err)
+	}
+	c.TransportSocketMatches = []*clusterv3.Cluster_TransportSocketMatch{{
+		Name:  endpointPickerHealthCheckSocketMatch,
+		Match: plaintextMatch,
+		TransportSocket: &corev3.TransportSocket{
+			Name:       "envoy.transport_sockets.raw_buffer",
+			ConfigType: &corev3.TransportSocket_TypedConfig{TypedConfig: rawBuffer},
+		},
+	}}
 	c.HealthChecks = []*corev3.HealthCheck{{
 		Timeout:            durationpb.New(endpointPickerHealthCheckPeriod),
 		Interval:           durationpb.New(endpointPickerHealthCheckPeriod),
@@ -393,13 +426,13 @@ func addStandbyEndpointPicker(c *clusterv3.Cluster, pool *gwaiev1.InferencePool,
 		HealthyThreshold:   wrapperspb.UInt32(endpointPickerHealthCheckThreshold),
 		// Each address is a Service. A check that kept its connection would stay on the Pod it
 		// first reached, and go on reporting that Pod after the Service has moved to a replacement.
+		// A connection that lives for one check is also never idle long enough for the cluster's
+		// HTTP/2 keepalive to send a PING on it, which a gRPC server may answer by closing it.
 		ReuseConnection: wrapperspb.Bool(false),
 		HealthChecker: &corev3.HealthCheck_GrpcHealthCheck_{
 			GrpcHealthCheck: &corev3.HealthCheck_GrpcHealthCheck{ServiceName: endpointPickerHealthCheckService},
 		},
-		// Offer h2 on the health check's TLS connection: a gRPC server may refuse a TLS connection
-		// that negotiates no protocol.
-		TlsOptions: &corev3.HealthCheck_TlsOptions{AlpnProtocols: []string{"h2"}},
+		TransportSocketMatchCriteria: plaintextMatch,
 	}}
 	// The health check needs about two seconds to see a dead endpoint picker. Until then, one
 	// failed connection or reset stream takes it out for new requests. So does one answer of 502,
@@ -422,6 +455,7 @@ func addStandbyEndpointPicker(c *clusterv3.Cluster, pool *gwaiev1.InferencePool,
 		BaseEjectionTime:                       durationpb.New(endpointPickerEjectionTime),
 		MaxEjectionPercent:                     wrapperspb.UInt32(100),
 	}
+	return nil
 }
 
 // httpProtocolOptionsForInferencePoolBackend builds TypedExtensionProtocolOptions for the
