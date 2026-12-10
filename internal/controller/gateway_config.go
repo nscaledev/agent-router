@@ -55,6 +55,15 @@ func (c *GatewayConfigController) Reconcile(ctx context.Context, req reconcile.R
 	if err := c.client.Get(ctx, req.NamespacedName, &gatewayConfig); err != nil {
 		if apierrors.IsNotFound(err) {
 			c.logger.Info("Deleting GatewayConfig", "namespace", req.Namespace, "name", req.Name)
+			// Gateways that still name it must drop its settings: their reconcile clears the
+			// config hash, so Envoy Gateway re-translates and the extension server applies the
+			// defaults again (for example the extproc circuit breaker).
+			gone := &aigv1b1.GatewayConfig{ObjectMeta: metav1.ObjectMeta{Name: req.Name, Namespace: req.Namespace}}
+			referencingGateways, listErr := c.findReferencingGateways(ctx, gone)
+			if listErr != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to find Gateways referencing deleted GatewayConfig: %w", listErr)
+			}
+			c.notifyReferencingGateways(gone, referencingGateways)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err

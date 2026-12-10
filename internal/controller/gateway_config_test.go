@@ -295,6 +295,31 @@ func TestGatewayConfigController_ReconcileNotFound(t *testing.T) {
 	require.Empty(t, eventCh.RequireItemsEventually(t, 0))
 }
 
+// A deleted GatewayConfig's settings must not outlive it: the Gateways still naming it are
+// notified, so their reconcile clears the config hash and Envoy Gateway re-translates.
+func TestGatewayConfigController_ReconcileDeletedNotifiesReferencingGateways(t *testing.T) {
+	fakeClient := requireNewFakeClientForGatewayConfig(t)
+	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+	c := NewGatewayConfigController(fakeClient, ctrl.Log, eventCh.Ch)
+
+	for _, gw := range []*gwapiv1.Gateway{
+		{ObjectMeta: metav1.ObjectMeta{Name: "referencing", Namespace: "default", Annotations: map[string]string{GatewayConfigAnnotationKey: "deleted-config"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "default", Annotations: map[string]string{GatewayConfigAnnotationKey: "other-config"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "other-namespace", Namespace: "elsewhere", Annotations: map[string]string{GatewayConfigAnnotationKey: "deleted-config"}}},
+	} {
+		gw.Spec = gwapiv1.GatewaySpec{GatewayClassName: "test-class"}
+		require.NoError(t, fakeClient.Create(t.Context(), gw))
+	}
+
+	result, err := c.Reconcile(t.Context(), reconcile.Request{
+		NamespacedName: client.ObjectKey{Name: "deleted-config", Namespace: "default"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+	events := eventCh.RequireItemsEventually(t, 1)
+	require.Equal(t, "referencing", events[0].Name)
+}
+
 func TestGatewayConfigController_ListErrorSetsNotAcceptedStatus(t *testing.T) {
 	fakeClient := requireNewFakeClientForGatewayConfig(t)
 	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
