@@ -482,6 +482,7 @@ func TestExtProcContainerHash_IgnoresCircuitBreaker(t *testing.T) {
 		{CircuitBreaker: &aigv1b1.GatewayConfigExtProcCircuitBreaker{MaxParallelRequests: ptr.To[int64](9000)}},
 		{CircuitBreaker: &aigv1b1.GatewayConfigExtProcCircuitBreaker{}},
 		{},
+		{MetadataForwardingNamespaces: []string{}}, // serializes like an omitted list
 	} {
 		require.Equal(t, omitted, b.extProcContainerHash(extProcContainerInput{
 			gatewayConfig: &aigv1b1.GatewayConfig{Spec: aigv1b1.GatewayConfigSpec{ExtProc: extProc}},

@@ -11,7 +11,6 @@ import (
 	stdjson "encoding/json" //nolint: depguard // the webhook and reconciler need byte-stable hashing; sonic does not guarantee stable field order.
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"strings"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -309,7 +308,8 @@ func extProcSpecForHash(spec *aigv1b1.GatewayConfigExtProc) *aigv1b1.GatewayConf
 	}
 	withoutCB := *spec
 	withoutCB.CircuitBreaker = nil
-	if reflect.DeepEqual(withoutCB, aigv1b1.GatewayConfigExtProc{}) {
+	// Compare serialized forms so an empty list counts as empty, as it does in the hash itself.
+	if marshaled, _ := stdjson.Marshal(withoutCB); string(marshaled) == "{}" {
 		return nil
 	}
 	return &withoutCB
