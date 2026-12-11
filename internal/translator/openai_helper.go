@@ -549,9 +549,16 @@ type sseMessageBody struct {
 	Usage        sseMessageUsage `json:"usage"`
 }
 
+// sseMessageUsage is the usage carried by message_start. Field meanings follow Anthropic, not
+// OpenAI: see splitPromptTokens.
 type sseMessageUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	// InputTokens is Anthropic input_tokens: UNCACHED input only, not OpenAI's total prompt_tokens.
+	InputTokens int `json:"input_tokens"`
+	// The cache fields are omitted when 0, so message_start is unchanged unless the backend reported
+	// cache use on the chunk that starts the message.
+	CacheReadInputTokens     int `json:"cache_read_input_tokens,omitempty"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	OutputTokens             int `json:"output_tokens"`
 }
 
 type sseContentBlockStartText struct {
@@ -678,6 +685,10 @@ type openAIStreamToAnthropicState struct {
 	blockIndex       int                       // current Anthropic content block index
 	activeTools      map[int64]*streamToolCall // keyed by OpenAI tool_call index
 	requestModel     string
+	// continuousUsageStats uses the backend's running usage: in message_start, and as the latest token
+	// usage. Off, usage on content chunks is ignored, as it always has been, even when the backend
+	// sends it unasked.
+	continuousUsageStats bool
 }
 
 type streamToolCall struct {
@@ -761,22 +772,15 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 	// Usage-only chunk (emitted when stream_options.include_usage=true)
 	// One of the two ways to indicate stream end (other is endOfStream)
 	if len(chunk.Choices) == 0 && chunk.Usage != nil {
-		// OpenAI's cached_tokens and cache_write_tokens are parts of
-		// prompt_tokens, while Anthropic counts cache_read_input_tokens and
-		// cache_creation_input_tokens next to input_tokens. Split the prompt
-		// so that the three add up to it and nothing is counted twice.
-		uncached, cacheRead, cacheWrite := splitPromptTokens(chunk.Usage.PromptTokens, chunk.Usage.PromptTokensDetails)
-		s.inputTokens = uncached
-		s.cacheReadTokens = cacheRead
-		s.cacheWriteTokens = cacheWrite
-		s.outputTokens = chunk.Usage.CompletionTokens
-		s.tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(
-			int64(uncached),
-			int64(s.outputTokens),
-			ptr.To(int64(cacheRead)),
-			ptr.To(int64(cacheWrite)),
-		)
+		s.recordUsage(chunk.Usage)
 		return s.emitClosingEvents(out)
+	}
+
+	// With running usage, a content chunk carries the cumulative usage so far. Recording it means the
+	// gateway's token usage, and the cost metadata built from it, has the latest totals even when the
+	// client aborts before the final usage-only chunk. Each chunk replaces the totals, never adds to them.
+	if s.continuousUsageStats && chunk.Usage != nil {
+		s.recordUsage(chunk.Usage)
 	}
 
 	if len(chunk.Choices) == 0 {
@@ -789,7 +793,7 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 
 	// Emit message_start on the first meaningful delta.
 	if !s.messageStarted && delta != nil {
-		if err := s.emitMessageStart(out); err != nil {
+		if err := s.emitMessageStart(chunk.Usage, out); err != nil {
 			return err
 		}
 	}
@@ -846,9 +850,41 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 	return nil
 }
 
-// emitMessageStart emits the Anthropic message_start SSE event.
-func (s *openAIStreamToAnthropicState) emitMessageStart(out *[]byte) error {
+// recordUsage sets the stream's usage from an OpenAI usage report, replacing any earlier one: OpenAI
+// usage is cumulative.
+func (s *openAIStreamToAnthropicState) recordUsage(usage *openai.Usage) {
+	// OpenAI's cached_tokens and cache_write_tokens are parts of
+	// prompt_tokens, while Anthropic counts cache_read_input_tokens and
+	// cache_creation_input_tokens next to input_tokens. Split the prompt
+	// so that the three add up to it and nothing is counted twice.
+	uncached, cacheRead, cacheWrite := splitPromptTokens(usage.PromptTokens, usage.PromptTokensDetails)
+	s.inputTokens = uncached
+	s.cacheReadTokens = cacheRead
+	s.cacheWriteTokens = cacheWrite
+	s.outputTokens = usage.CompletionTokens
+	s.tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(
+		int64(uncached),
+		int64(s.outputTokens),
+		ptr.To(int64(cacheRead)),
+		ptr.To(int64(cacheWrite)),
+	)
+}
+
+// emitMessageStart emits the Anthropic message_start SSE event. usage is the running usage on the
+// chunk that starts the message, nil when the backend sent none.
+func (s *openAIStreamToAnthropicState) emitMessageStart(usage *openai.Usage, out *[]byte) error {
 	s.messageStarted = true
+	// Without running usage, input tokens are not yet known; message_delta.usage reports them.
+	var startUsage sseMessageUsage
+	if s.continuousUsageStats && usage != nil {
+		// Split like message_delta: Anthropic input_tokens is the uncached part, never prompt_tokens.
+		uncached, cacheRead, cacheWrite := splitPromptTokens(usage.PromptTokens, usage.PromptTokensDetails)
+		startUsage = sseMessageUsage{
+			InputTokens:              uncached,
+			CacheReadInputTokens:     cacheRead,
+			CacheCreationInputTokens: cacheWrite,
+		}
+	}
 	payload := sseMessageStart{
 		Type: "message_start",
 		Message: sseMessageBody{
@@ -859,8 +895,7 @@ func (s *openAIStreamToAnthropicState) emitMessageStart(out *[]byte) error {
 			Model:        cmp.Or(s.model, s.requestModel),
 			StopReason:   nil,
 			StopSequence: nil,
-			// Input tokens are not yet known; they will be reported in message_delta.usage.
-			Usage: sseMessageUsage{InputTokens: 0, OutputTokens: 0},
+			Usage:        startUsage,
 		},
 	}
 	data, err := json.Marshal(payload)

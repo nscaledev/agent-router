@@ -1243,6 +1243,9 @@ type StreamOptions struct {
 	// and the choices field will always be an empty array.
 	// All other chunks will also include a usage field, but with a null value.
 	IncludeUsage bool `json:"include_usage,omitempty"` //nolint:tagliatelle //follow openai api
+	// ContinuousUsageStats, if set, asks for the running token usage on every chunk, not only the
+	// final one. vLLM and SGLang extension; not part of the OpenAI API.
+	ContinuousUsageStats bool `json:"continuous_usage_stats,omitempty"` //nolint:tagliatelle //follow vLLM api
 }
 
 type ToolType string
