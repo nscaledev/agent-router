@@ -1230,8 +1230,12 @@ func TestAnthropicToOpenAITranslator_RequestBody_ContinuousUsageStats(t *testing
 				return
 			}
 			require.True(t, ok)
-			// Byte comparison: with the option off the request must be exactly what it was before.
-			require.Equal(t, tc.wantStreamOptions, string(streamOptions))
+			if !tc.continuousUsageStats {
+				// Byte comparison: with the option off the request must be exactly what it was before.
+				require.Equal(t, tc.wantStreamOptions, string(streamOptions))
+				return
+			}
+			require.JSONEq(t, tc.wantStreamOptions, string(streamOptions))
 		})
 	}
 }
@@ -1274,6 +1278,13 @@ func TestAnthropicToOpenAITranslator_ResponseBody_ContinuousUsageStats(t *testin
 		events := parseSSEEventsFromBytes(convertStream(t, true, stream))
 		require.Equal(t, "message_start", events[0].eventType)
 		require.Contains(t, events[0].data, `"usage":{"input_tokens":0,"output_tokens":0}`)
+	})
+
+	t.Run("on: message_start reports input only, never the chunk's output so far", func(t *testing.T) {
+		stream := "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n" +
+			"data: [DONE]\n\n"
+		events := parseSSEEventsFromBytes(convertStream(t, true, stream))
+		require.Contains(t, events[0].data, `"usage":{"input_tokens":10,"output_tokens":0}`)
 	})
 
 	t.Run("on: cached above prompt is ignored, as in message_delta", func(t *testing.T) {

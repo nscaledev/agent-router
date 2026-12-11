@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	testsinternal "github.com/envoyproxy/ai-gateway/tests/internal"
@@ -92,6 +94,9 @@ func TestAIServiceBackends(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		expErr string
+		// unstructured submits the YAML as written. The typed object drops zero values with
+		// omitempty, so it cannot send an explicit `false`.
+		unstructured bool
 	}{
 		{name: "basic.yaml"},
 		{name: "anthropic-schema.yaml"},
@@ -110,7 +115,7 @@ func TestAIServiceBackends(t *testing.T) {
 			expErr: "headerValueFilters is only honored by GCPAnthropic and AWSAnthropic backends",
 		},
 		{name: "continuous-usage-stats-openai.yaml"},
-		{name: "continuous-usage-stats-false-any-schema.yaml"},
+		{name: "continuous-usage-stats-false-any-schema.yaml", unstructured: true},
 		{
 			name:   "continuous-usage-stats-unsupported-schema.yaml",
 			expErr: "continuousUsageStats is only honored by OpenAI backends",
@@ -120,9 +125,16 @@ func TestAIServiceBackends(t *testing.T) {
 			data, err := testdata.ReadFile(path.Join("testdata/aiservicebackends", tc.name))
 			require.NoError(t, err)
 
-			aiBackend := &aigv1b1.AIServiceBackend{}
-			err = yaml.UnmarshalStrict(data, aiBackend)
-			require.NoError(t, err)
+			var aiBackend client.Object
+			if tc.unstructured {
+				u := &unstructured.Unstructured{}
+				require.NoError(t, yaml.Unmarshal(data, &u.Object))
+				aiBackend = u
+			} else {
+				typed := &aigv1b1.AIServiceBackend{}
+				require.NoError(t, yaml.UnmarshalStrict(data, typed))
+				aiBackend = typed
+			}
 
 			if tc.expErr != "" {
 				require.ErrorContains(t, c.Create(ctx, aiBackend), tc.expErr)
