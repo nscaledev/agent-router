@@ -34,7 +34,7 @@ upstream release/v1.2 (v1.2.1, 45ccd9fe)
   + embedding passthrough fixes  9 commits, the fork's own
   + release tag format           1 commit
   + fixes after rc2-nscale.1     6 commits, from upstream main and the fork's main
-  + fixes after nscale.1         8 commits, from upstream main and the fork's main
+  + fixes after nscale.1         11 commits, from upstream main and the fork's main
 ```
 
 
@@ -288,6 +288,18 @@ Fixes merged after `v1.2.1-nscale.1` was tagged.
 - `cfed3160`, from `705188d5` (#128, unmerged), adapted: a data-plane test for `continuousUsageStats`.
   Why: it runs the request and the converted stream through Envoy and the extproc, which the unit tests do not.
   The backend here also reports cache writes. It goes with the fix above and retires with it.
+
+- `e1d4f76c`, from `e82a7a19` (#127): bump `github.com/klauspost/compress` to v1.20.2 in `tools/go.mod`.
+  Why: v1.18.7 has the zstd `DecodeAll` crash in GHSA-fpmh-frq8-7rj8. The root `go.mod` already has v1.20.2
+  from layer 6. `tools/` holds build tooling only, so this keeps scanners clean rather than changing the
+  shipped images. Dependabot opens security updates against `main` only, so this branch gets them by hand.
+
+- `0b02d6e4`, from `35391082`, and `4a8baaf1`, from `7a7852c4` (#133): bump OpenTelemetry to v1.47.0, including
+  `go.opentelemetry.io/otel/sdk/log` from v0.21.0 to v1.47.0.
+  Why: GHSA-q7gw-24fr-5p69 (medium): attribute values made of U+FFFD runes bypass `AttributeValueLengthLimit`.
+  It affects `otel/sdk` and `otel/trace` v1.46.0, which the first commit bumps, and `otel/sdk/log` v0.21.0,
+  which the second bumps. All are fixed in v1.47.0 and are in the root `go.mod`, so they ship in the images.
+  Both commits are as on the fork's `main`.
 
 
 Not included
