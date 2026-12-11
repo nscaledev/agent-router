@@ -44,6 +44,8 @@ type anthropicToOpenAIV1ChatCompletionTranslator struct {
 	requestModel          internalapi.RequestModel
 	stream                bool
 	streamState           *openAIStreamToAnthropicState
+	// continuousUsageStats asks the backend for running usage on streams. See SetContinuousUsageStats.
+	continuousUsageStats bool
 	// The path of the chat completions endpoint, prefixed with the OpenAI path prefix.
 	path string
 	// Redaction configuration for debug logging
@@ -63,6 +65,9 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) RequestBody(_ []byte, body
 
 	// Convert Anthropic message request body to OpenAI format.
 	openAIReq := buildOpenAIChatCompletionRequest(body, a.modelNameOverride)
+	if a.continuousUsageStats && openAIReq.StreamOptions != nil {
+		openAIReq.StreamOptions.ContinuousUsageStats = true
+	}
 
 	newBody, err = json.Marshal(openAIReq)
 	if err != nil {
@@ -80,8 +85,9 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) RequestBody(_ []byte, body
 
 	if body.Stream {
 		a.streamState = &openAIStreamToAnthropicState{
-			activeTools:  make(map[int64]*streamToolCall),
-			requestModel: a.requestModel,
+			activeTools:          make(map[int64]*streamToolCall),
+			requestModel:         a.requestModel,
+			continuousUsageStats: a.continuousUsageStats,
 		}
 	}
 
@@ -90,6 +96,16 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) RequestBody(_ []byte, body
 		{contentLengthHeaderName, strconv.Itoa(len(newBody))},
 	}
 	return
+}
+
+// SetContinuousUsageStats implements [ContinuousUsageStatsSetter].
+//
+// When enabled, a streaming request asks the backend for usage on every chunk
+// (stream_options.continuous_usage_stats), and message_start reports the input tokens from the
+// chunk that starts the message. Usage on other content chunks is ignored: message_delta still
+// reports the final usage chunk, so the rest of the converted stream is unchanged.
+func (a *anthropicToOpenAIV1ChatCompletionTranslator) SetContinuousUsageStats(enabled bool) {
+	a.continuousUsageStats = enabled
 }
 
 // ResponseHeaders implements [AnthropicMessagesTranslator.ResponseHeaders].

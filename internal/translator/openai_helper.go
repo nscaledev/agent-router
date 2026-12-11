@@ -574,9 +574,15 @@ type sseMessageBody struct {
 	Usage        sseMessageUsage `json:"usage"`
 }
 
+// sseMessageUsage is the usage carried by message_start. Field meanings follow Anthropic, not
+// OpenAI: see anthropicInputUsage.
 type sseMessageUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	// InputTokens is Anthropic input_tokens: UNCACHED input only, not OpenAI's total prompt_tokens.
+	InputTokens int `json:"input_tokens"`
+	// CacheReadInputTokens is cached input. Omitted when 0, so message_start is unchanged unless
+	// the backend reported cached input on the chunk that starts the message.
+	CacheReadInputTokens int `json:"cache_read_input_tokens,omitempty"`
+	OutputTokens         int `json:"output_tokens"`
 }
 
 type sseContentBlockStartText struct {
@@ -705,6 +711,9 @@ type openAIStreamToAnthropicState struct {
 	blockIndex       int                       // current Anthropic content block index
 	activeTools      map[int64]*streamToolCall // keyed by OpenAI tool_call index
 	requestModel     string
+	// continuousUsageStats reports the backend's running usage in message_start. Off, message_start
+	// reports zero usage even when the backend sends usage unasked, as it always has.
+	continuousUsageStats bool
 }
 
 type streamToolCall struct {
@@ -815,7 +824,7 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 
 	// Emit message_start on the first meaningful delta.
 	if !s.messageStarted && delta != nil {
-		if err := s.emitMessageStart(out); err != nil {
+		if err := s.emitMessageStart(chunk.Usage, out); err != nil {
 			return err
 		}
 	}
@@ -872,9 +881,20 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 	return nil
 }
 
-// emitMessageStart emits the Anthropic message_start SSE event.
-func (s *openAIStreamToAnthropicState) emitMessageStart(out *[]byte) error {
+// emitMessageStart emits the Anthropic message_start SSE event. usage is the running usage on the
+// chunk that starts the message, nil when the backend sent none.
+func (s *openAIStreamToAnthropicState) emitMessageStart(usage *openai.Usage, out *[]byte) error {
 	s.messageStarted = true
+	// Without running usage, input tokens are not yet known; message_delta.usage reports them.
+	var startUsage sseMessageUsage
+	if s.continuousUsageStats && usage != nil {
+		// Split like message_delta: Anthropic input_tokens is the uncached part, never prompt_tokens.
+		input := splitOpenAIPromptTokens(usage.PromptTokens, usage.PromptTokensDetails)
+		startUsage = sseMessageUsage{
+			InputTokens:          input.uncachedInputTokens,
+			CacheReadInputTokens: input.cacheReadInputTokens,
+		}
+	}
 	payload := sseMessageStart{
 		Type: "message_start",
 		Message: sseMessageBody{
@@ -885,8 +905,7 @@ func (s *openAIStreamToAnthropicState) emitMessageStart(out *[]byte) error {
 			Model:        cmp.Or(s.model, s.requestModel),
 			StopReason:   nil,
 			StopSequence: nil,
-			// Input tokens are not yet known; they will be reported in message_delta.usage.
-			Usage: sseMessageUsage{InputTokens: 0, OutputTokens: 0},
+			Usage:        startUsage,
 		},
 	}
 	data, err := json.Marshal(payload)
