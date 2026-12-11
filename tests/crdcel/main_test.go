@@ -109,6 +109,12 @@ func TestAIServiceBackends(t *testing.T) {
 			name:   "header-value-filters-unsupported-schema.yaml",
 			expErr: "headerValueFilters is only honored by GCPAnthropic and AWSAnthropic backends",
 		},
+		{name: "continuous-usage-stats-openai.yaml"},
+		{name: "continuous-usage-stats-false-any-schema.yaml"},
+		{
+			name:   "continuous-usage-stats-unsupported-schema.yaml",
+			expErr: "continuousUsageStats is only honored by OpenAI backends",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := testdata.ReadFile(path.Join("testdata/aiservicebackends", tc.name))

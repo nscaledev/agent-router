@@ -238,6 +238,10 @@ type Backend struct {
 	// HeaderValueFilters filter individual values out of multi-valued request headers before sending
 	// the request to the backend. Optional.
 	HeaderValueFilters []HTTPHeaderValueFilter `json:"headerValueFilters,omitempty"`
+	// ContinuousUsageStats asks the backend for token usage on every streamed chunk
+	// (stream_options.continuous_usage_stats). Optional; honored only by translators that
+	// implement translator.ContinuousUsageStatsSetter.
+	ContinuousUsageStats bool `json:"continuousUsageStats,omitempty"`
 }
 
 // BackendAuth corresponds partially to BackendSecurityPolicy in api/v1alpha1/api.go.
