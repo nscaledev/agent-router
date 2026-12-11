@@ -34,7 +34,7 @@ upstream release/v1.2 (v1.2.1, 45ccd9fe)
   + embedding passthrough fixes  9 commits, the fork's own
   + release tag format           1 commit
   + fixes after rc2-nscale.1     6 commits, from upstream main and the fork's main
-  + fixes after nscale.1         6 commits, from upstream main and the fork's main
+  + fixes after nscale.1         8 commits, from upstream main and the fork's main
 ```
 
 
@@ -273,14 +273,16 @@ Fixes merged after `v1.2.1-nscale.1` was tagged.
   `main` has no cache write case, so it was added here. This is a test-only commit; it goes with the fix
   above and retires with it.
 
-- `572582c9`, from `96e33050`, `80c27e8b` and `21e2e75e` (#128, unmerged), adapted: the AIServiceBackend field
-  `continuousUsageStats`.
+- `572582c9`, from `96e33050` and `80c27e8b`; `09f23c58`, from `21e2e75e`; and `a96357bc`, from `024add00`
+  (all #128, unmerged), adapted: the AIServiceBackend field `continuousUsageStats`.
   Why: an aborted streamed `/anthropic/v1/messages` request on an OpenAI-compatible backend billed nothing,
   because the backend reported usage only in its last chunk. With the field on, the converter asks the backend
   for usage on every chunk (`stream_options.continuous_usage_stats`, a vLLM and SGLang extension), so billing
-  can use the last running totals. `message_start` also reports the first chunk's input, split like
-  `message_delta`. Off unless a backend asks for it, and OpenAI backends only. Adapted to use the split from
-  `eabe530e`, so cache writes are reported too. Not proposed upstream yet, so this entry has no named
+  can use the last running totals: the converter records each chunk's usage, so the gateway's cost metadata
+  has the latest totals when the client aborts. `message_start` also reports the first chunk's input, split
+  like `message_delta`. Off unless a backend asks for it, and OpenAI backends only. Adapted to use the split
+  from `eabe530e`, so cache writes are reported too. `572582c9`'s message also names `21e2e75e`, which was
+  applied later as `09f23c58`. Not proposed upstream yet, so this entry has no named
   replacement.
 
 - `cfed3160`, from `705188d5` (#128, unmerged), adapted: a data-plane test for `continuousUsageStats`.
