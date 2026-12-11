@@ -393,6 +393,7 @@ func TestGatewayController_reconcileFilterConfigSecret(t *testing.T) {
 					// Header name should be normalized to lowercase in the filter config.
 					{Name: "X-Foo", Value: "foo"},
 				}, Remove: []string{"x-Bar"}},
+				ContinuousUsageStats: true,
 			},
 		},
 		{
@@ -498,6 +499,16 @@ func TestGatewayController_reconcileFilterConfigSecret(t *testing.T) {
 		require.Equal(t, "x-foo", fc.Backends[0].HeaderMutation.Set[0].Name)
 		require.Equal(t, "foo", fc.Backends[0].HeaderMutation.Set[0].Value)
 		require.Equal(t, "x-bar", fc.Backends[0].HeaderMutation.Remove[0])
+
+		// continuousUsageStats reaches the filter config only for the backend that enables it.
+		continuousUsageStats := map[string]bool{}
+		for _, b := range fc.Backends {
+			continuousUsageStats[b.Name] = b.ContinuousUsageStats
+		}
+		require.Equal(t, map[string]bool{
+			"ns/apple/route/route1/rule/0/ref/0":  true,
+			"ns/orange/route/route2/rule/0/ref/0": false,
+		}, continuousUsageStats)
 	}
 }
 

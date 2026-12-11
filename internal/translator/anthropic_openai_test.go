@@ -1140,3 +1140,167 @@ func TestAnthropicToOpenAITranslator_ResponseBody_StreamStateNilGuard(t *testing
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "stream state not initialized")
 }
+
+// continuousUsageStream is an OpenAI chat stream as vLLM sends it with stream_options.continuous_usage_stats:
+// every chunk, including the role-only chunk that starts the message, carries the running usage, then the
+// usage-only chunk carries the final totals. prompt_tokens 10 with 4 cached: Anthropic input_tokens 6.
+const continuousUsageStream = "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n" +
+	"data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n" +
+	"data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n" +
+	"data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n" +
+	"data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n" +
+	"data: [DONE]\n\n"
+
+// continuousUsageStreamWantOff is the converted continuousUsageStream with running usage off, captured from
+// the converter before continuousUsageStats existed. It must stay byte-for-byte identical: with the option
+// off, usage the backend sends unasked on content chunks changes nothing.
+const continuousUsageStreamWantOff = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"chatcmpl-1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"gpt-4o\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n" +
+	"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+	"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n" +
+	"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" world\"}}\n\n" +
+	"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+	"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":6,\"cache_read_input_tokens\":4,\"output_tokens\":3}}\n\n" +
+	"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+// cacheWriteStream reports both cache reads and cache writes on the chunk that starts the message:
+// prompt_tokens 10 = 3 uncached + 4 read + 3 written.
+const cacheWriteStream = "data: {\"id\":\"chatcmpl-2\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":4,\"cache_write_tokens\":3}}}\n\n" +
+	"data: {\"id\":\"chatcmpl-2\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":4,\"cache_write_tokens\":3}}}\n\n" +
+	"data: [DONE]\n\n"
+
+// cacheWriteStreamWantOff is the converted cacheWriteStream with running usage off, captured from
+// this branch before continuousUsageStats existed.
+const cacheWriteStreamWantOff = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"chatcmpl-2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"gpt-4o\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n" +
+	"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+	"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n" +
+	"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+	"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":4,\"cache_creation_input_tokens\":3,\"output_tokens\":1}}\n\n" +
+	"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+// convertStream runs stream through a fresh streaming converter, with continuousUsageStats set as given.
+func convertStream(t *testing.T, continuousUsageStats bool, stream string) []byte {
+	t.Helper()
+	tr := NewAnthropicToChatCompletionOpenAITranslator("v1", "")
+	if continuousUsageStats {
+		tr.(ContinuousUsageStatsSetter).SetContinuousUsageStats(true)
+	}
+	_, _, err := tr.RequestBody(nil, &anthropic.MessagesRequest{
+		Model:     "claude-test",
+		MaxTokens: 100,
+		Stream:    true,
+		Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
+	}, false)
+	require.NoError(t, err)
+	_, body, _, _, err := tr.ResponseBody(nil, strings.NewReader(stream), true, nil)
+	require.NoError(t, err)
+	return body
+}
+
+func TestAnthropicToOpenAITranslator_RequestBody_ContinuousUsageStats(t *testing.T) {
+	tests := []struct {
+		name                 string
+		continuousUsageStats bool
+		stream               bool
+		wantStreamOptions    string // raw JSON of stream_options; empty means absent.
+	}{
+		{name: "on, streaming: asks for running usage", continuousUsageStats: true, stream: true, wantStreamOptions: `{"include_usage":true,"continuous_usage_stats":true}`},
+		{name: "off, streaming: final usage only, as before", stream: true, wantStreamOptions: `{"include_usage":true}`},
+		{name: "on, non-streaming: no stream_options, which vLLM rejects without stream", continuousUsageStats: true},
+		{name: "off, non-streaming: no stream_options"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := NewAnthropicToChatCompletionOpenAITranslator("v1", "")
+			if tc.continuousUsageStats {
+				tr.(ContinuousUsageStatsSetter).SetContinuousUsageStats(true)
+			}
+			_, newBody, err := tr.RequestBody(nil, &anthropic.MessagesRequest{
+				Model:     "claude-test",
+				MaxTokens: 100,
+				Stream:    tc.stream,
+				Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
+			}, false)
+			require.NoError(t, err)
+
+			var got map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(newBody, &got))
+			streamOptions, ok := got["stream_options"]
+			if tc.wantStreamOptions == "" {
+				require.False(t, ok, "stream_options must be absent, got %s", streamOptions)
+				return
+			}
+			require.True(t, ok)
+			// Byte comparison: with the option off the request must be exactly what it was before.
+			require.Equal(t, tc.wantStreamOptions, string(streamOptions))
+		})
+	}
+}
+
+func TestAnthropicToOpenAITranslator_ResponseBody_ContinuousUsageStats(t *testing.T) {
+	t.Run("off: usage sent unasked leaves the stream byte-for-byte unchanged", func(t *testing.T) {
+		require.Equal(t, continuousUsageStreamWantOff, string(convertStream(t, false, continuousUsageStream)))
+	})
+
+	t.Run("on: message_start carries the first chunk's input, split like message_delta", func(t *testing.T) {
+		events := parseSSEEventsFromBytes(convertStream(t, true, continuousUsageStream))
+		require.Equal(t, "message_start", events[0].eventType)
+		require.JSONEq(t, `{"type":"message_start","message":{"id":"chatcmpl-1","type":"message","role":"assistant","content":[],"model":"gpt-4o","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":6,"cache_read_input_tokens":4,"output_tokens":0}}}`, events[0].data)
+
+		// Anthropic input_tokens is the uncached part: input_tokens + cache_read_input_tokens == prompt_tokens (10).
+		var start struct {
+			Message struct {
+				Usage struct {
+					InputTokens          int `json:"input_tokens"`
+					CacheReadInputTokens int `json:"cache_read_input_tokens"`
+				} `json:"usage"`
+			} `json:"message"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(events[0].data), &start))
+		assert.Equal(t, 10, start.Message.Usage.InputTokens+start.Message.Usage.CacheReadInputTokens,
+			"message_start input_tokens + cache_read_input_tokens must equal prompt_tokens, never prompt_tokens + cached")
+	})
+
+	t.Run("on: usage on content chunks changes nothing after message_start", func(t *testing.T) {
+		on := parseSSEEventsFromBytes(convertStream(t, true, continuousUsageStream))
+		off := parseSSEEventsFromBytes([]byte(continuousUsageStreamWantOff))
+		require.Len(t, on, len(off))
+		assert.Equal(t, off[1:], on[1:])
+	})
+
+	t.Run("on: no usage on the first chunk leaves message_start at zero", func(t *testing.T) {
+		stream := "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}]}\n\n" +
+			"data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n" +
+			"data: [DONE]\n\n"
+		events := parseSSEEventsFromBytes(convertStream(t, true, stream))
+		require.Equal(t, "message_start", events[0].eventType)
+		require.Contains(t, events[0].data, `"usage":{"input_tokens":0,"output_tokens":0}`)
+	})
+
+	t.Run("on: cached above prompt is ignored, as in message_delta", func(t *testing.T) {
+		stream := "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":14}}}\n\n" +
+			"data: [DONE]\n\n"
+		events := parseSSEEventsFromBytes(convertStream(t, true, stream))
+		require.Contains(t, events[0].data, `"usage":{"input_tokens":10,"output_tokens":0}`)
+	})
+
+	t.Run("off: cache writes sent unasked leave the stream byte-for-byte unchanged", func(t *testing.T) {
+		require.Equal(t, cacheWriteStreamWantOff, string(convertStream(t, false, cacheWriteStream)))
+	})
+
+	t.Run("on: message_start splits cache writes out like message_delta", func(t *testing.T) {
+		on := parseSSEEventsFromBytes(convertStream(t, true, cacheWriteStream))
+		off := parseSSEEventsFromBytes([]byte(cacheWriteStreamWantOff))
+		require.JSONEq(t, `{"type":"message_start","message":{"id":"chatcmpl-2","type":"message","role":"assistant","content":[],"model":"gpt-4o","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":3,"cache_read_input_tokens":4,"cache_creation_input_tokens":3,"output_tokens":0}}}`, on[0].data)
+		// input_tokens + cache_read_input_tokens + cache_creation_input_tokens == prompt_tokens (10).
+		assert.Equal(t, off[1:], on[1:])
+	})
+
+	t.Run("on: the Anthropic Go SDK accumulates the final usage", func(t *testing.T) {
+		msg := accumulateAnthropicMessage(t, convertStream(t, true, continuousUsageStream))
+		assert.Equal(t, int64(6), msg.Usage.InputTokens)
+		assert.Equal(t, int64(4), msg.Usage.CacheReadInputTokens)
+		assert.Equal(t, int64(3), msg.Usage.OutputTokens)
+		require.Len(t, msg.Content, 1)
+		assert.Equal(t, "Hello world", msg.Content[0].Text)
+	})
+}
