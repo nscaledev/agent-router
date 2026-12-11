@@ -83,6 +83,10 @@ curl -H "Content-Type: application/json" \
 - GCP Anthropic
 - AWS Anthropic
 - AWS Bedrock
+- OpenAI-compatible providers (with automatic translation to chat completions). For backends
+  that support `stream_options.continuous_usage_stats`, such as vLLM and SGLang, set
+  `continuousUsageStats: true` on the AIServiceBackend to have them report token usage on every
+  streamed chunk, so a stream the client aborts still has usage to account.
 
 **Example:**
 
