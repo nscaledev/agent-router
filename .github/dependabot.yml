@@ -60,8 +60,11 @@ updates:
           - "*"
 
   - package-ecosystem: gomod
+    # /tools is listed here but not for main. Dependabot security updates cover every manifest on main, but they
+    # never target another branch, so these version updates are the only automated bumps the release branch gets.
     directories:
       - "/"
+      - "/tools"
     target-branch: release/v1.2.1-nscale
     schedule:
       interval: weekly
