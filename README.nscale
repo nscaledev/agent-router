@@ -280,9 +280,10 @@ Fixes merged after `v1.2.1-nscale.1` was tagged.
 
 - `0b02d6e4`, from `35391082`, and `4a8baaf1`, from `7a7852c4` (#133): bump OpenTelemetry to v1.47.0, including
   `go.opentelemetry.io/otel/sdk/log` from v0.21.0 to v1.47.0.
-  Why: `otel/sdk/log` v0.21.0 has the medium-severity GHSA-q7gw-24fr-5p69, fixed in v1.47.0. It is in the
-  root `go.mod`, so it ships in the images. v1.47.0 needs the rest of OpenTelemetry at v1.47.0, which is the
-  first commit. Both are as on the fork's `main`.
+  Why: GHSA-q7gw-24fr-5p69 (medium): attribute values made of U+FFFD runes bypass `AttributeValueLengthLimit`.
+  It affects `otel/sdk` and `otel/trace` v1.46.0, which the first commit bumps, and `otel/sdk/log` v0.21.0,
+  which the second bumps. All are fixed in v1.47.0 and are in the root `go.mod`, so they ship in the images.
+  Both commits are as on the fork's `main`.
 
 
 Not included
