@@ -1,20 +1,22 @@
-Nscale release v1.2.1-nscale.1
+Nscale release v1.2.1-nscale.2
 ==============================
 
 This branch, `release/v1.2.1-nscale`, is the Nscale build of Agent Router (Envoy AI Gateway) v1.2.1. It is
 upstream's v1.2 patch series plus fixes the fork needs that upstream has not released on v1.2 yet.
 
-It follows `v1.2.1-rc2-nscale.1`. Upstream tagged the final v1.2.1 on the same commit as v1.2.1-rc2, so the base
-is unchanged; this release adds the fixes in layer 6.
+It follows `v1.2.1-nscale.1` on the same upstream base, and adds the fixes in layer 7: HTTP/2 keepalive to the
+endpoint picker, a standby endpoint picker for an InferencePool, cache tokens on Anthropic requests to OpenAI
+backends, running token usage on converted Anthropic streams (`continuousUsageStats`), time per output token
+buckets below 10 ms, `klauspost/compress` v1.20.2 in `tools/`, and OpenTelemetry v1.47.0.
 
-Release tag: `nscale/v1.2.1-nscale.1`. Pushing the tag runs `.github/workflows/release.yaml`, which publishes:
+Release tag: `nscale/v1.2.1-nscale.2`. Pushing the tag runs `.github/workflows/release.yaml`, which publishes:
 
 | Artifact          | Location                                                                                |
 |-------------------|-----------------------------------------------------------------------------------------|
-| Controller image  | `registry.nscale.com/envir/ai-gateway-controller:v1.2.1-nscale.1`                       |
-| Extproc image     | `registry.nscale.com/envir/ai-gateway-extproc:v1.2.1-nscale.1`                          |
-| Helm chart        | `oci://registry.nscale.com/helm-charts/ai-gateway-helm`, version `v1.2.1-nscale.1`      |
-| CRDs Helm chart   | `oci://registry.nscale.com/helm-charts/ai-gateway-crds-helm`, version `v1.2.1-nscale.1` |
+| Controller image  | `registry.nscale.com/envir/ai-gateway-controller:v1.2.1-nscale.2`                       |
+| Extproc image     | `registry.nscale.com/envir/ai-gateway-extproc:v1.2.1-nscale.2`                          |
+| Helm chart        | `oci://registry.nscale.com/helm-charts/ai-gateway-helm`, version `v1.2.1-nscale.2`      |
+| CRDs Helm chart   | `oci://registry.nscale.com/helm-charts/ai-gateway-crds-helm`, version `v1.2.1-nscale.2` |
 | GitHub release    | Draft release on the tag, with the charts and `aigw` binaries attached                  |
 
 Images carry the `org.opencontainers.image.revision` label with the commit they were built from. The chart is
