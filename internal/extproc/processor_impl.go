@@ -795,6 +795,12 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 		}
 	}
 
+	if backend.Backend.ContinuousUsageStats {
+		if setter, ok := u.translator.(translator.ContinuousUsageStatsSetter); ok {
+			setter.SetContinuousUsageStats(true)
+		}
+	}
+
 	switch redactor := u.translator.(type) {
 	case translator.ResponseRedactor:
 		redactor.SetRedactionConfig(u.parent.debugLogEnabled, u.parent.enableRedaction, u.logger)

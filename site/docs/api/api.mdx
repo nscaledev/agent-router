@@ -3474,6 +3474,11 @@ AIServiceBackendSpec details the AIServiceBackend configuration.
   type="[HTTPHeaderValueFilter](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluefilter) array"
   required="false"
   description="HeaderValueFilters filter individual values out of multi-valued request headers before sending<br />the request to this backend, so that one value an upstream provider does not accept does not<br />fail the whole request. At most one filter per header name.<br />Only GCPAnthropic and AWSAnthropic backends honor this, and today only for the<br />`anthropic-beta` header — a filter naming any other header is accepted but has no effect.<br />Setting it on a backend with any other schema is rejected."
+/><ApiField
+  name="continuousUsageStats"
+  type="boolean"
+  required="false"
+  description="ContinuousUsageStats, when true, asks this backend to report token usage on every streamed<br />chunk, not only in the final one, by sending `stream_options.continuous_usage_stats: true`.<br />With running usage on the backend's stream, a stream the client aborts before the end can<br />still be accounted from its last reported totals.<br />`continuous_usage_stats` is an extension of the OpenAI API, supported by vLLM and SGLang.<br />Enable this only for backends that accept it: a strict OpenAI-compatible backend may reject<br />a request carrying an unknown field.<br />Only OpenAI backends honor this, and today only for Anthropic Messages requests the gateway<br />converts to chat completions. On those streams the converted `message_start` event also<br />reports the input tokens from the backend's first chunk. Setting it on a backend with any<br />other schema is rejected. Defaults to false."
 />
 
 

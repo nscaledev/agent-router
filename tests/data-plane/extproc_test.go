@@ -166,6 +166,14 @@ var (
 		},
 	}
 
+	// testUpstreamOpenAIContinuousUsageBackend asks for running usage on streams converted from
+	// Anthropic Messages.
+	testUpstreamOpenAIContinuousUsageBackend = filterapi.Backend{
+		Name:                 "testupstream-openai-continuous-usage",
+		Schema:               openAISchema,
+		ContinuousUsageStats: true,
+	}
+
 	// envoyConfig is the embedded Envoy configuration template.
 	//
 	//go:embed envoy.yaml

@@ -47,6 +47,7 @@ type AIServiceBackendList struct {
 // AIServiceBackendSpec details the AIServiceBackend configuration.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.headerValueFilters) || self.schema.name == 'GCPAnthropic' || self.schema.name == 'AWSAnthropic'",message="headerValueFilters is only honored by GCPAnthropic and AWSAnthropic backends"
+// +kubebuilder:validation:XValidation:rule="!has(self.continuousUsageStats) || !self.continuousUsageStats || self.schema.name == 'OpenAI'",message="continuousUsageStats is only honored by OpenAI backends"
 type AIServiceBackendSpec struct {
 	// APISchema specifies the API schema of the output format of requests from
 	// Envoy that this AIServiceBackend can accept as incoming requests.
@@ -90,6 +91,23 @@ type AIServiceBackendSpec struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
 	HeaderValueFilters []HTTPHeaderValueFilter `json:"headerValueFilters,omitempty"`
+
+	// ContinuousUsageStats, when true, asks this backend to report token usage on every streamed
+	// chunk, not only in the final one, by sending `stream_options.continuous_usage_stats: true`.
+	// With running usage on the backend's stream, a stream the client aborts before the end can
+	// still be accounted from its last reported totals.
+	//
+	// `continuous_usage_stats` is an extension of the OpenAI API, supported by vLLM and SGLang.
+	// Enable this only for backends that accept it: a strict OpenAI-compatible backend may reject
+	// a request carrying an unknown field.
+	//
+	// Only OpenAI backends honor this, and today only for Anthropic Messages requests the gateway
+	// converts to chat completions. On those streams the converted `message_start` event also
+	// reports the input tokens from the backend's first chunk. Setting it on a backend with any
+	// other schema is rejected. Defaults to false.
+	//
+	// +optional
+	ContinuousUsageStats bool `json:"continuousUsageStats,omitempty"`
 
 	// TODO: maybe add backend-level LLMRequestCost configuration that overrides the AIGatewayRoute-level LLMRequestCost.
 	// 	That may be useful for the backend that has a different cost calculation logic.
