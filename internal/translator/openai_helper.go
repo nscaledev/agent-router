@@ -711,8 +711,9 @@ type openAIStreamToAnthropicState struct {
 	blockIndex       int                       // current Anthropic content block index
 	activeTools      map[int64]*streamToolCall // keyed by OpenAI tool_call index
 	requestModel     string
-	// continuousUsageStats reports the backend's running usage in message_start. Off, message_start
-	// reports zero usage even when the backend sends usage unasked, as it always has.
+	// continuousUsageStats uses the backend's running usage: in message_start, and as the latest token
+	// usage. Off, usage on content chunks is ignored, as it always has been, even when the backend
+	// sends it unasked.
 	continuousUsageStats bool
 }
 
@@ -797,21 +798,15 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 	// Usage-only chunk (emitted when stream_options.include_usage=true)
 	// One of the two ways to indicate stream end (other is endOfStream)
 	if len(chunk.Choices) == 0 && chunk.Usage != nil {
-		// OpenAI's cached_tokens is a breakdown within prompt_tokens, while Anthropic's cache fields are
-		// additive to input_tokens. Splitting (rather than forwarding prompt_tokens as input_tokens
-		// beside the cached count) is what prevents double-counting.
-		s.input = splitOpenAIPromptTokens(chunk.Usage.PromptTokens, chunk.Usage.PromptTokensDetails)
-		s.outputTokens = chunk.Usage.CompletionTokens
-		// The metrics helper sums uncached + cache read, so TokenUsage.InputTokens is the total prompt_tokens.
-		// cache_write_tokens is not forwarded: it is already inside prompt_tokens and Anthropic-shaped
-		// cache creation would add it on top.
-		s.tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(
-			int64(s.input.uncachedInputTokens),
-			int64(s.outputTokens),
-			ptr.To(int64(s.input.cacheReadInputTokens)),
-			ptr.To(int64(0)),
-		)
+		s.recordUsage(chunk.Usage)
 		return s.emitClosingEvents(out)
+	}
+
+	// With running usage, a content chunk carries the cumulative usage so far. Recording it means the
+	// gateway's token usage, and the cost metadata built from it, has the latest totals even when the
+	// client aborts before the final usage-only chunk. Each chunk replaces the totals, never adds to them.
+	if s.continuousUsageStats && chunk.Usage != nil {
+		s.recordUsage(chunk.Usage)
 	}
 
 	if len(chunk.Choices) == 0 {
@@ -879,6 +874,25 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 	}
 
 	return nil
+}
+
+// recordUsage sets the stream's usage from an OpenAI usage report, replacing any earlier one: OpenAI
+// usage is cumulative.
+func (s *openAIStreamToAnthropicState) recordUsage(usage *openai.Usage) {
+	// OpenAI's cached_tokens is a breakdown within prompt_tokens, while Anthropic's cache fields are
+	// additive to input_tokens. Splitting (rather than forwarding prompt_tokens as input_tokens
+	// beside the cached count) is what prevents double-counting.
+	s.input = splitOpenAIPromptTokens(usage.PromptTokens, usage.PromptTokensDetails)
+	s.outputTokens = usage.CompletionTokens
+	// The metrics helper sums uncached + cache read, so TokenUsage.InputTokens is the total prompt_tokens.
+	// cache_write_tokens is not forwarded: it is already inside prompt_tokens and Anthropic-shaped
+	// cache creation would add it on top.
+	s.tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(
+		int64(s.input.uncachedInputTokens),
+		int64(s.outputTokens),
+		ptr.To(int64(s.input.cacheReadInputTokens)),
+		ptr.To(int64(0)),
+	)
 }
 
 // emitMessageStart emits the Anthropic message_start SSE event. usage is the running usage on the

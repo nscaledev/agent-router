@@ -19,6 +19,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/json"
+	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
 
 func TestAnthropicToOpenAITranslator_RequestBody(t *testing.T) {
@@ -1238,6 +1239,15 @@ const continuousUsageStreamWantOff = "event: message_start\ndata: {\"type\":\"me
 // convertStream runs stream through a fresh streaming converter, with continuousUsageStats set as given.
 func convertStream(t *testing.T, continuousUsageStats bool, stream string) []byte {
 	t.Helper()
+	body, _ := convertStreamChunks(t, continuousUsageStats, true, stream)
+	return body
+}
+
+// convertStreamChunks feeds each chunk to the converter in its own ResponseBody call, as Envoy does, and
+// returns the converted bytes and the token usage the last call returned. endOfStream marks the last
+// call; false is a stream the client aborted.
+func convertStreamChunks(t *testing.T, continuousUsageStats, endOfStream bool, chunks ...string) ([]byte, metrics.TokenUsage) {
+	t.Helper()
 	tr := NewAnthropicToChatCompletionOpenAITranslator("v1", "")
 	if continuousUsageStats {
 		tr.(ContinuousUsageStatsSetter).SetContinuousUsageStats(true)
@@ -1249,9 +1259,15 @@ func convertStream(t *testing.T, continuousUsageStats bool, stream string) []byt
 		Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
 	}, false)
 	require.NoError(t, err)
-	_, body, _, _, err := tr.ResponseBody(nil, strings.NewReader(stream), true, nil)
-	require.NoError(t, err)
-	return body
+	var out []byte
+	var usage metrics.TokenUsage
+	for i, chunk := range chunks {
+		_, body, u, _, err := tr.ResponseBody(nil, strings.NewReader(chunk), endOfStream && i == len(chunks)-1, nil)
+		require.NoError(t, err)
+		out = append(out, body...)
+		usage = u
+	}
+	return out, usage
 }
 
 func TestAnthropicToOpenAITranslator_RequestBody_ContinuousUsageStats(t *testing.T) {
@@ -1350,6 +1366,39 @@ func TestAnthropicToOpenAITranslator_ResponseBody_ContinuousUsageStats(t *testin
 			"data: [DONE]\n\n"
 		events := parseSSEEventsFromBytes(convertStream(t, true, stream))
 		require.Contains(t, events[0].data, `"usage":{"input_tokens":0,"cache_read_input_tokens":10,"output_tokens":0}`)
+	})
+
+	// The two content chunks of an aborted stream: running usage, prompt 10 (4 cached), then 1 and 2
+	// completion tokens. No finish chunk and no usage-only chunk arrive.
+	abortedChunks := []string{
+		"data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n",
+		"data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n",
+	}
+
+	t.Run("on: an aborted stream returns the latest running usage, replaced not summed", func(t *testing.T) {
+		_, usage := convertStreamChunks(t, true, false, abortedChunks...)
+		input, ok := usage.InputTokens()
+		require.True(t, ok)
+		assert.Equal(t, uint32(10), input, "metrics input is the total prompt_tokens, not 20 from two chunks")
+		cached, ok := usage.CachedInputTokens()
+		require.True(t, ok)
+		assert.Equal(t, uint32(4), cached)
+		output, ok := usage.OutputTokens()
+		require.True(t, ok)
+		assert.Equal(t, uint32(2), output, "the latest cumulative count, not 1+2")
+	})
+
+	t.Run("off: an aborted stream returns no usage, as before", func(t *testing.T) {
+		_, usage := convertStreamChunks(t, false, false, abortedChunks...)
+		assert.True(t, usage.IsZero())
+	})
+
+	t.Run("on: the final usage chunk replaces the running totals", func(t *testing.T) {
+		_, usage := convertStreamChunks(t, true, true, continuousUsageStream)
+		input, _ := usage.InputTokens()
+		cached, _ := usage.CachedInputTokens()
+		output, _ := usage.OutputTokens()
+		assert.Equal(t, []uint32{10, 4, 3}, []uint32{input, cached, output})
 	})
 
 	t.Run("on: the Anthropic Go SDK accumulates the final usage", func(t *testing.T) {

@@ -102,8 +102,9 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) RequestBody(_ []byte, body
 //
 // When enabled, a streaming request asks the backend for usage on every chunk
 // (stream_options.continuous_usage_stats), and message_start reports the input tokens from the
-// chunk that starts the message. Usage on other content chunks is ignored: message_delta still
-// reports the final usage chunk, so the rest of the converted stream is unchanged.
+// chunk that starts the message. The returned token usage follows the latest running totals, so an
+// aborted stream still has usage to account. The other converted events are unchanged: message_delta
+// still reports the final usage chunk.
 func (a *anthropicToOpenAIV1ChatCompletionTranslator) SetContinuousUsageStats(enabled bool) {
 	a.continuousUsageStats = enabled
 }
