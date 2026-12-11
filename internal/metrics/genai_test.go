@@ -83,6 +83,38 @@ func TestNewGenAI(t *testing.T) {
 	assert.Equal(t, "Time per output token generated after the first token for successful responses.", outputToken.Description)
 }
 
+func TestGenAIOutputTokenLatencyBucketBoundaries(t *testing.T) {
+	// The time_per_output_token histogram must resolve observations below 0.01 s so that output
+	// speeds above 100 tokens per second (1 / 0.01 s) are distinguishable. Every edge at or above
+	// 0.01 s stays unchanged, so observations there keep the buckets existing quantiles rely on.
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer func() { require.NoError(t, provider.Shutdown(context.Background())) }()
+
+	g := newGenAI(provider.Meter("test.ai.gateway"))
+	ctx := context.Background()
+	g.outputTokenLatency.Record(ctx, 0.002)
+	g.outputTokenLatency.Record(ctx, 0.008)
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(ctx, &rm))
+	require.NotEmpty(t, rm.ScopeMetrics)
+
+	var histogram metricdata.Histogram[float64]
+	for _, m := range rm.ScopeMetrics[0].Metrics {
+		if m.Name == genaiMetricServerTimePerOutputToken {
+			histogram = m.Data.(metricdata.Histogram[float64])
+		}
+	}
+	require.NotEmpty(t, histogram.DataPoints, "expected data points after recording")
+	assert.Equal(t,
+		[]float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5},
+		histogram.DataPoints[0].Bounds)
+	// 0.002 s falls in the (0.001, 0.0025] bucket and 0.008 s in the (0.005, 0.01] bucket, so
+	// the two speeds (500 and 125 tokens per second) land in different buckets below 0.01 s.
+	assert.Equal(t, []uint64{0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, histogram.DataPoints[0].BucketCounts)
+}
+
 func TestGenAiConstants(t *testing.T) {
 	// Consistency check ensuring nobody accidentally changes standard semantic conventions
 	assert.Equal(t, "gen_ai.client.token.usage", genaiMetricClientTokenUsage)
