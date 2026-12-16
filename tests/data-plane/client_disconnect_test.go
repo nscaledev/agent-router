@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/version"
+	"github.com/envoyproxy/ai-gateway/tests/internal/dataplaneenv"
 	"github.com/envoyproxy/ai-gateway/tests/internal/testupstreamlib"
 )
 
@@ -50,12 +52,13 @@ func TestAnthropicStreamClientDisconnectBillsRunningUsage(t *testing.T) {
 
 	// Two content chunks, each carrying the cumulative usage so far, and every count changes between them. The
 	// stream then stalls: no final usage-only chunk and no [DONE]. Billing the second chunk's totals means they
-	// replaced the first chunk's, rather than being added to them or left stale.
+	// replaced the first chunk's, rather than being added to them or left stale. Both chunks repeat
+	// prompt_tokens_details; a backend that sends it only on the first chunk is not covered here.
 	const upstreamBody = `{"id":"chatcmpl-disconnect","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9,"prompt_tokens_details":{"cached_tokens":3}}}
 {"id":"chatcmpl-disconnect","model":"gpt-4o","choices":[{"index":0,"delta":{"content":" there"},"finish_reason":null}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4}}}`
-	// The converted delta for the second chunk. The response body passes through the extproc before it reaches
-	// the client, so once the client reads this, the extproc has recorded the second chunk's usage.
-	const lastDelta = `"delta":{"type":"text_delta","text":" there"}`
+	// The text of the second chunk. The response body passes through the extproc before it reaches the client,
+	// so once the client reads its converted delta, the extproc has recorded the second chunk's usage.
+	const lastText = " there"
 
 	for _, tc := range []struct {
 		name    string
@@ -77,19 +80,21 @@ func TestAnthropicStreamClientDisconnectBillsRunningUsage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testCaseID := fmt.Sprintf("client-disconnect-%s-%d", tc.backend, time.Now().UnixNano())
-			streamUntilDisconnect(t, env.EnvoyListenerPort(), tc.backend, testCaseID, upstreamBody, lastDelta)
+			streamUntilDisconnect(t, env.EnvoyListenerPort(), tc.backend, testCaseID, upstreamBody, lastText)
+			waitForAccessLogLine(t, env, testCaseID)
 
-			// The access log is written once the stream is torn down, and Envoy flushes it on an interval
-			// (10s by default), so the line can trail the disconnect by several seconds.
-			var lines []disconnectAccessLogLine
-			require.Eventually(t, func() bool {
-				lines = accessLogLinesFor(t, env.EnvoyStdout(), testCaseID)
-				return len(lines) > 0
-			}, 30*time.Second, 200*time.Millisecond, "no access log line for %s", testCaseID)
+			// Envoy writes access log lines in order, so once a later request's line is out, any second line for
+			// the disconnected request would be out too.
+			sentinelID := testCaseID + "-sentinel"
+			sendSentinelRequest(t, env.EnvoyListenerPort(), sentinelID)
+			waitForAccessLogLine(t, env, sentinelID)
 
 			// One request, one log line: the billing fields are written once.
+			lines := accessLogLinesFor(env.EnvoyStdout(), testCaseID)
 			require.Len(t, lines, 1)
-			line := lines[0]
+			var line disconnectAccessLogLine
+			require.NoError(t, json.Unmarshal([]byte(lines[0]), &line), lines[0])
+			t.Logf("access log line: %s", lines[0])
 			// Proves the client really disconnected mid-stream rather than the stream completing.
 			require.Equal(t, "downstream_remote_disconnect", line.ResponseCodeDetails)
 
@@ -130,8 +135,8 @@ type disconnectAccessLogLine struct {
 }
 
 // streamUntilDisconnect streams a converted Anthropic request whose upstream stalls after upstreamBody, reads
-// the response until it contains lastDelta, and then disconnects.
-func streamUntilDisconnect(t *testing.T, listenerPort int, backend, testCaseID, upstreamBody, lastDelta string) {
+// the response until a text delta carries lastText, and then disconnects.
+func streamUntilDisconnect(t *testing.T, listenerPort int, backend, testCaseID, upstreamBody, lastText string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
@@ -152,30 +157,67 @@ func streamUntilDisconnect(t *testing.T, listenerPort int, backend, testCaseID, 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	var received strings.Builder
+	matched := false
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
 		received.WriteString(scanner.Text() + "\n")
-		if strings.Contains(scanner.Text(), lastDelta) {
-			// Disconnect while the upstream still holds the stream open.
-			cancel()
+		if matched && scanner.Text() == "" {
+			cancel() // The event is complete, and the upstream still holds the stream open.
 			return
 		}
+		data, ok := strings.CutPrefix(scanner.Text(), "data:")
+		if !ok {
+			continue
+		}
+		var event struct {
+			Type  string `json:"type"`
+			Delta struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"delta"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(data), &event), data)
+		if event.Type == "content_block_delta" && event.Delta.Type == "text_delta" && event.Delta.Text == lastText {
+			matched = true
+		}
 	}
-	t.Fatalf("stream ended before %s (err: %v); received:\n%s", lastDelta, scanner.Err(), received.String())
+	t.Fatalf("stream ended before a text delta of %q (err: %v); received:\n%s", lastText, scanner.Err(), received.String())
 }
 
-// accessLogLinesFor returns the access log lines for the test case.
-func accessLogLinesFor(t *testing.T, accessLog, testCaseID string) []disconnectAccessLogLine {
-	var lines []disconnectAccessLogLine
+// sendSentinelRequest sends a request that completes normally, so it gets an access log line of its own.
+func sendSentinelRequest(t *testing.T, listenerPort int, testCaseID string) {
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("http://localhost:%d/v1/models", listenerPort), nil)
+	require.NoError(t, err)
+	req.Header.Set("x-test-backend", "openai")
+	req.Header.Set("x-test-case-id", testCaseID)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+}
+
+// waitForAccessLogLine waits for an access log line for the test case. Envoy flushes the access log on an
+// interval (10s by default), so a line can trail its request by several seconds.
+func waitForAccessLogLine(t *testing.T, env *dataplaneenv.TestEnvironment, testCaseID string) {
+	require.Eventually(t, func() bool {
+		return len(accessLogLinesFor(env.EnvoyStdout(), testCaseID)) > 0
+	}, 30*time.Second, 200*time.Millisecond, "no access log line for %s", testCaseID)
+}
+
+// accessLogLinesFor returns the raw access log lines for the test case. It matches on the test case ID alone,
+// so a line whose other fields do not decode is still counted.
+func accessLogLinesFor(accessLog, testCaseID string) []string {
+	var lines []string
 	scanner := bufio.NewScanner(strings.NewReader(accessLog))
 	for scanner.Scan() {
-		var l disconnectAccessLogLine
+		var l struct {
+			TestCaseID string `json:"test_case_id"`
+		}
 		if err := json.Unmarshal(scanner.Bytes(), &l); err != nil {
 			continue // Envoy's stdout also carries func-e's startup output.
 		}
 		if l.TestCaseID == testCaseID {
-			t.Logf("access log line: %s", scanner.Text())
-			lines = append(lines, l)
+			lines = append(lines, scanner.Text())
 		}
 	}
 	return lines
