@@ -322,6 +322,12 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if r.Header.Get(ResponseHoldOpenKey) != "" {
+			s.Logger.Println("holding the response open until the connection closes")
+			<-r.Context().Done()
+			return
+		}
+
 		if gz != nil {
 			_ = gz.Close()
 		}
