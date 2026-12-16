@@ -32,6 +32,7 @@ static_resources:
                           used_token: "%DYNAMIC_METADATA(io.envoy.ai_gateway:used_token)%"
                           some_cel: "%DYNAMIC_METADATA(io.envoy.ai_gateway:some_cel)%"
                           cached_input_token: "%DYNAMIC_METADATA(io.envoy.ai_gateway:cached_input_token)%"
+                          cache_creation_input_token: "%DYNAMIC_METADATA(io.envoy.ai_gateway:cache_creation_input_token)%"
                           output_token: "%DYNAMIC_METADATA(io.envoy.ai_gateway:output_token)%"
                           total_token: "%DYNAMIC_METADATA(io.envoy.ai_gateway:total_token)%"
                           test_case_id: "%REQ(x-test-case-id)%"

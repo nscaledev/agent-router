@@ -37,9 +37,10 @@ func TestAnthropicStreamClientDisconnectBillsRunningUsage(t *testing.T) {
 		GlobalLLMRequestCosts: []filterapi.GlobalLLMRequestCost{
 			{MetadataKey: "used_token", Type: filterapi.LLMRequestCostTypeInputToken},
 			{MetadataKey: "cached_input_token", Type: filterapi.LLMRequestCostTypeCachedInputToken},
+			{MetadataKey: "cache_creation_input_token", Type: filterapi.LLMRequestCostTypeCacheCreationInputToken},
 			{MetadataKey: "output_token", Type: filterapi.LLMRequestCostTypeOutputToken},
 			{MetadataKey: "total_token", Type: filterapi.LLMRequestCostTypeTotalToken},
-			{MetadataKey: "some_cel", Type: filterapi.LLMRequestCostTypeCEL, CEL: "input_tokens * 3u + cached_input_tokens + output_tokens * 5u"},
+			{MetadataKey: "some_cel", Type: filterapi.LLMRequestCostTypeCEL, CEL: "input_tokens * 3u + cached_input_tokens + cache_creation_input_tokens * 7u + output_tokens * 5u"},
 		},
 		Backends: []filterapi.Backend{
 			testUpstreamOpenAIBackend,
@@ -54,8 +55,8 @@ func TestAnthropicStreamClientDisconnectBillsRunningUsage(t *testing.T) {
 	// stream then stalls: no final usage-only chunk and no [DONE]. Billing the second chunk's totals means they
 	// replaced the first chunk's, rather than being added to them or left stale. Both chunks repeat
 	// prompt_tokens_details; a backend that sends it only on the first chunk is not covered here.
-	const upstreamBody = `{"id":"chatcmpl-disconnect","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9,"prompt_tokens_details":{"cached_tokens":3}}}
-{"id":"chatcmpl-disconnect","model":"gpt-4o","choices":[{"index":0,"delta":{"content":" there"},"finish_reason":null}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4}}}`
+	const upstreamBody = `{"id":"chatcmpl-disconnect","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":1}}}
+{"id":"chatcmpl-disconnect","model":"gpt-4o","choices":[{"index":0,"delta":{"content":" there"},"finish_reason":null}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":2}}}`
 	// The text of the second chunk. The response body passes through the extproc before it reaches the client,
 	// so once the client reads its converted delta, the extproc has recorded the second chunk's usage.
 	const lastText = " there"
@@ -69,8 +70,8 @@ func TestAnthropicStreamClientDisconnectBillsRunningUsage(t *testing.T) {
 		{
 			name:    "continuous usage stats on",
 			backend: "openai-continuous-usage",
-			// Input is the whole prompt: 6 uncached + 4 cached. CEL: 10*3 + 4 + 2*5 = 44.
-			expBilling: &disconnectBilling{input: 10, cachedInput: 4, output: 2, total: 12, cel: 44},
+			// Input is the whole prompt: 4 uncached + 4 cached + 2 cache writes. CEL: 10*3 + 4 + 2*7 + 2*5 = 58.
+			expBilling: &disconnectBilling{input: 10, cachedInput: 4, cacheCreation: 2, output: 2, total: 12, cel: 58},
 		},
 		{
 			// The backend sends the same running usage unasked, and the converter ignores it, as before.
@@ -101,17 +102,19 @@ func TestAnthropicStreamClientDisconnectBillsRunningUsage(t *testing.T) {
 			if tc.expBilling == nil {
 				require.Nil(t, line.UsedToken, "input tokens")
 				require.Nil(t, line.CachedInputToken, "cached input tokens")
+				require.Nil(t, line.CacheCreationToken, "cache creation input tokens")
 				require.Nil(t, line.OutputToken, "output tokens")
 				require.Nil(t, line.TotalToken, "total tokens")
 				require.Nil(t, line.SomeCel, "CEL cost")
 				return
 			}
 			require.Equal(t, *tc.expBilling, disconnectBilling{
-				input:       derefOrNegative(line.UsedToken),
-				cachedInput: derefOrNegative(line.CachedInputToken),
-				output:      derefOrNegative(line.OutputToken),
-				total:       derefOrNegative(line.TotalToken),
-				cel:         derefOrNegative(line.SomeCel),
+				input:         derefOrNegative(line.UsedToken),
+				cachedInput:   derefOrNegative(line.CachedInputToken),
+				cacheCreation: derefOrNegative(line.CacheCreationToken),
+				output:        derefOrNegative(line.OutputToken),
+				total:         derefOrNegative(line.TotalToken),
+				cel:           derefOrNegative(line.SomeCel),
 			})
 		})
 	}
@@ -119,7 +122,7 @@ func TestAnthropicStreamClientDisconnectBillsRunningUsage(t *testing.T) {
 
 // disconnectBilling is the billing a disconnected request is expected to record.
 type disconnectBilling struct {
-	input, cachedInput, output, total, cel float64
+	input, cachedInput, cacheCreation, output, total, cel float64
 }
 
 // disconnectAccessLogLine is a line of the stdout access log in envoy.yaml. A billing field is nil when the
@@ -129,6 +132,7 @@ type disconnectAccessLogLine struct {
 	ResponseCodeDetails string   `json:"response_code_details"`
 	UsedToken           *float64 `json:"used_token"`
 	CachedInputToken    *float64 `json:"cached_input_token"`
+	CacheCreationToken  *float64 `json:"cache_creation_input_token"`
 	OutputToken         *float64 `json:"output_token"`
 	TotalToken          *float64 `json:"total_token"`
 	SomeCel             *float64 `json:"some_cel"`
