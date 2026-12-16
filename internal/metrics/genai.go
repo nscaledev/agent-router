@@ -118,6 +118,8 @@ func newGenAI(meter metric.Meter) *genAI {
 			metric.WithUnit("s"),
 			// Edges below 0.01 s keep output speeds above 100 tokens per second (1 / 0.01 s)
 			// distinguishable, matching the low-end resolution of time_to_first_token above.
+			// These edges depart on purpose from the OTel GenAI semconv recommendation, which
+			// upstream envoyproxy/ai-gateway uses: keep them when syncing from upstream.
 			metric.WithExplicitBucketBoundaries(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5),
 		),
 	}
