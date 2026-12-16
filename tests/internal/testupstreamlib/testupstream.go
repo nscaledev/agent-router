@@ -51,4 +51,8 @@ const (
 	//
 	// The value must be either "small", "medium" or "large".
 	FakeResponseHeaderKey = "x-fake-response"
+	// ResponseHoldOpenKey is the key to hold an "sse" or "sse-gzip" response open after its last event,
+	// until the connection closes. Any non-empty value enables it. The stream then never ends on its own,
+	// which lets a test disconnect the client part-way through a stream.
+	ResponseHoldOpenKey = "x-response-hold-open"
 )
